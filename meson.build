@@ -7,7 +7,7 @@ i18n = import('i18n')
 add_project_arguments('-DGETTEXT_PACKAGE="singularity-usage"', language: 'c')
 subdir('po')
 
-gtk_dep   = dependency('gtk4')
+gtk_dep   = dependency('sit-1')
 gee_dep   = dependency('gee-0.8')
 posix_dep = meson.get_compiler('vala').find_library('posix')
 m_dep     = meson.get_compiler('c').find_library('m', required: false)
