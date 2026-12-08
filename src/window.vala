@@ -76,7 +76,7 @@ namespace Singularity.Apps.Usage {
             start_page = new WelcomePage ();
             start_page.app_icon_name = "dev.sinty.usage";
             start_page.title = _("Disk Usage");
-            start_page.subtitle = _("See what takes up space on your drives and in your folders.");
+            start_page.subtitle = _("Disk usage by drive and folder.");
             start_page.add_action ("user-home", _("Scan Home"), _("Your personal files and folders"), () => start_scan (new Location (Environment.get_home_dir (), _("Home"), "user-home-symbolic")));
             start_page.add_action ("drive-harddisk-system", _("Scan the System"), _("Everything on the system drive"), () => start_scan (new Location ("/", _("System"), "drive-harddisk-system-symbolic")));
             start_page.add_action ("folder-open", _("Scan a Folder"), _("Pick any folder or drive"), () => choose_folder ());
@@ -429,7 +429,7 @@ namespace Singularity.Apps.Usage {
 
         private void trash (Node node) {
             var dlg = new ConfirmDialog (app, _("Move to Trash?"), "user-trash-symbolic",
-                _("\"%s\" (%s) will be moved to the Trash.").printf (node.name, GLib.format_size ((uint64) node.size)),
+                _("Moves \"%s\" (%s) to the Trash.").printf (node.name, GLib.format_size ((uint64) node.size)),
                 _("Move to Trash"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dlg.transient_for = this;
             dlg.response.connect ((r) => {
@@ -439,7 +439,7 @@ namespace Singularity.Apps.Usage {
                         File.new_for_path (node.path ()).trash_async.end (res);
                         remove_node (node);
                     } catch (Error e) {
-                        var err = new ConfirmDialog.message (app, _("Could Not Move to Trash"), "dialog-error-symbolic", e.message, _("Close"));
+                        var err = new ConfirmDialog.message (app, _("Can't Move to Trash"), "dialog-error-symbolic", e.message, _("Close"));
                         err.transient_for = this;
                         err.present ();
                     }
