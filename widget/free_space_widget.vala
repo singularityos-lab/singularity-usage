@@ -81,9 +81,9 @@ namespace Singularity.Apps.Usage {
             cr.set_source_rgba (fg.red, fg.green, fg.blue, 0.12);
             cr.arc (cx, cy, r, 0, 2 * Math.PI);
             cr.stroke ();
-            var accent = Gdk.RGBA ();
+            var accent = Sit.RGBA ();
             accent.parse (fraction >= 0.9 ? "#e01b24" : Singularity.Style.StyleManager.get_default ().accent_hex);
-            Gdk.cairo_set_source_rgba (cr, accent);
+            Sit.cairo_set_source_rgba (cr, accent);
             double start = -Math.PI / 2;
             if (fraction > 0.005) {
                 cr.arc (cx, cy, r, start, start + 2 * Math.PI * double.min (1, fraction));
@@ -188,7 +188,7 @@ namespace Singularity.Apps.Usage {
     public static Object singularity_usage_widget_new () {
         try {
             string exe = FileUtils.read_link ("/proc/self/exe");
-            Intl.bindtextdomain ("singularity-usage", Path.build_filename (Path.get_dirname (Path.get_dirname (exe)), "share", "locale"));
+            Intl.bindtextdomain ("singularity-usage", GLib.Path.build_filename (GLib.Path.get_dirname (GLib.Path.get_dirname (exe)), "share", "locale"));
             Intl.bind_textdomain_codeset ("singularity-usage", "UTF-8");
         } catch (Error e) {
         }

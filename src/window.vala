@@ -252,7 +252,7 @@ namespace Singularity.Apps.Usage {
                     return;
                 }
             }
-            string label = path == "/" ? _("System") : Path.get_basename (path);
+            string label = path == "/" ? _("System") : GLib.Path.get_basename (path);
             start_scan (new Location (path, label, "folder-symbolic"));
         }
 

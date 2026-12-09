@@ -111,7 +111,7 @@ namespace Singularity.Apps.Usage {
             if (root == null) return;
             for (int i = 0; i < segments.length; i++) {
                 var s = segments[i];
-                var c = Gdk.RGBA ();
+                var c = Sit.RGBA ();
                 c.parse (PALETTE[s.hue]);
                 double fade = 1.0 - s.depth * 0.14;
                 double r1 = inner + s.depth * ring + 1;
