@@ -278,11 +278,8 @@ struct UsageWindow implements col.Cloner<UsageWindow> {
         var rows = col.NewVec<locationRow>()
         var path = ""
         self.mutate(fn(&state usageState) void capture(&rows, &path) {
-            rows = state.rows.Copy()
-            match state.location {
-                Some(found): { path = text.Copy(found.path) }
-                None: {}
-            }
+            rows = col.CloneVec<locationRow>(state.rows)
+            path = locationPath(state.location)
         })
         var index = 0
         while index < rows.Len() {
@@ -366,8 +363,7 @@ struct UsageWindow implements col.Cloner<UsageWindow> {
         }
         var index = 0
         while index < codes.Len() {
-            const code = codes.Take(index) else { return }
-            self.host.Emitter().Emit(code)
+            self.host.Emitter().Emit(codes.Take(index))
             index += 1
         }
     }
@@ -648,7 +644,7 @@ struct UsageWindow implements col.Cloner<UsageWindow> {
         discard sinty.RunWithResult<String>(fn() String capture($path) {
             match gio.FileTrash(path) {
                 Ok: ""
-                Err(problem): problem.Message
+                Err(problem): text.Copy(problem.Message)
             }
         }, fn(problem String) void capture(window, node) {
             if problem == "" {
@@ -739,6 +735,13 @@ fn usageWindowOf(window sit.Window) Option<UsageWindow> {
         discard windows.Visit(key, fn(shown UsageWindow) void capture(&found) { found = .Some(shown) })
     })
     found
+}
+
+fn locationPath(location Option<Location>) String {
+    match location {
+        Some(found): text.Copy(found.path)
+        None: ""
+    }
 }
 
 fn windowKey(window sit.Window) String {
@@ -861,7 +864,7 @@ fn newUsageWindow(host sinty.AppHost) UsageWindow {
     window.installActions()
     discard stack.OnVisibleChildName(fn() void capture(window) { window.syncActions() })
     window.syncActions()
-    discard shell.Window.OnDestroy(fn() void capture(window, shownKey, key) {
+    discard shell.Window.OnDestroy(fn() void capture(window, $shownKey, $key) {
         window.stop()
         usageShown.Edit(fn(&windows col.Map<UsageWindow>) void capture(shownKey) { discard windows.Remove(shownKey) })
         usageWindows.Edit(fn(&states col.Map<usageState>) void capture(key) { discard states.Remove(key) })

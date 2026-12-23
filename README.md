@@ -9,7 +9,7 @@ Disk Usage for the [Singularity Desktop Environment](https://github.com/singular
 ## Requirements
 
 - [Meson](https://mesonbuild.com/) ≥ 1.0
-- Foundation SDK 1.7.0
+- Foundation SDK
 
 The Vala version stays in `legacy/`; build it with `-Dlegacy_vala=true`, which needs the Vala compiler, GTK4, libgee-0.8 and
 [libsingularity](https://github.com/singularityos-lab/libsingularity).

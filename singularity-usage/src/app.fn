@@ -213,6 +213,13 @@ fn usageCss() String {
 
 fn main(args [String]) i32 {
     i18n.SetLocale("singularity-usage", i18n.ProgramLocaleDirectory())
+    var options = sinty.NewAppOptions("singularity-usage")
+    options.Add("home", "", tr("Scan your home folder"), "")
+    options.Add("system", "", tr("Scan the system drive"), "")
+    match options.Settle(args) {
+        Some(status): { return status }
+        None: {}
+    }
     sinty.RunApp<usageApp>("dev.sinty.usage", "singularity-usage", tr("Disk Usage"), true, args, fn(host sinty.AppHost) usageApp {
         usageApp { host = host }
     })
