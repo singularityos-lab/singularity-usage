@@ -1,3 +1,4 @@
 singularity-usage/src/app.fn
 singularity-usage/src/rings.fn
 singularity-usage/src/window.fn
+widget/src/free_space_widget.fn

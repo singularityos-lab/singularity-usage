@@ -1,0 +1,215 @@
+package usagewidget
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+fn tr(message String) String { i18n.TrIn("singularity-usage", message) }
+
+/// Creates the provider of the free space widget.
+fn NewFreeSpaceProvider() sinty.OverviewWidgetProvider {
+    var sizes = col.NewVec<sinty.WidgetSize>()
+    sizes.Push(sinty.NewWidgetSize(1, 1))
+    sizes.Push(sinty.NewWidgetSize(2, 1))
+    sinty.NewOverviewWidgetProvider("usage.free-space", "dev.sinty.usage", tr("Free Space"), "drive-harddisk-symbolic", sizes,
+        fn(instance String, size sinty.WidgetSize, $config Option<sinty.Variant>) sit.WidgetRef {
+            discard instance
+            discard config
+            newFreeSpaceWidget(size.W)
+        },
+        fn(instance String) void { discard instance },
+        fn(instance String) bool {
+            discard instance
+            false
+        })
+}
+
+/// One mounted file system and its space.
+struct Volume implements col.Cloner<Volume> {
+    path String
+    label String
+    total u64
+    free u64
+
+    fn usedFraction(self) f64 { if self.total > 0 { reals.OfUnsigned(self.total - self.free) / reals.OfUnsigned(self.total) } else { 0.0 } }
+
+    fn Clone(self) Volume { Volume { path = text.Copy(self.path) label = text.Copy(self.label) total = self.total free = self.free } }
+}
+
+fn queryVolume(path String, label String, &seen texts.List) Option<Volume> {
+    const space = gio.QueryFilesystemInfo(path) else { return .None }
+    const info = gio.Lstat(path) else { return .None }
+    const id = format.U64(info.Dev)
+    if seen.Contains(id) return .None
+    seen.Append(text.Copy(id))
+    if space.Size == 0 return .None
+    .Some(Volume { path = text.Copy(path) label = text.Copy(label) total = space.Size free = space.Free })
+}
+
+fn allVolumes() col.Vec<Volume> {
+    var list = col.NewVec<Volume>()
+    var seen = texts.NewList()
+    match queryVolume("/", tr("System"), &seen) {
+        Some(found): list.Push($found)
+        None: {}
+    }
+    match queryVolume(gio.HomeDirectory(), tr("Home"), &seen) {
+        Some(found): list.Push($found)
+        None: {}
+    }
+    const mounts = services.VolumeMonitorDefault().Mounts()
+    var index = 0
+    while index < mounts.Len() {
+        const mount = col.At(mounts, index)
+        index += 1
+        match queryVolume(mount.Path, mount.Name, &seen) {
+            Some(found): list.Push($found)
+            None: {}
+        }
+    }
+    list
+}
+
+fn smaller(a f64, b f64) f64 { if a < b { a } else { b } }
+
+fn larger(a f64, b f64) f64 { if a > b { a } else { b } }
+
+fn newSpaceRing(fraction f64) sit.DrawingArea {
+    const ring = sit.NewDrawingArea()
+    ring.SetDrawFunc(fn(area sit.DrawingArea, canvas sit.Canvas, width i32, height i32) void capture(fraction) {
+        drawRing(area, canvas, f64.From(width), f64.From(height), fraction)
+    })
+    const drawn = ring
+    sinty.OnAccentChanged(ring, fn() void capture(drawn) { drawn.QueueDraw() })
+    ring
+}
+
+fn drawRing(area sit.DrawingArea, canvas sit.Canvas, width f64, height f64, fraction f64) void {
+    const pi = 3.141592653589793
+    const size = smaller(width, height)
+    const line = larger(5.0, size * 0.1)
+    const radius = (size - line) / 2.0 - 1.0
+    const x = width / 2.0
+    const y = height / 2.0
+    const color = area.GetColor()
+    canvas.SetLineWidth(line)
+    canvas.SetLineCap(.Round)
+    canvas.SetSourceRgba(color.Red, color.Green, color.Blue, 0.12)
+    canvas.Arc(x, y, radius, 0.0, 2.0 * pi)
+    canvas.Stroke()
+    if fraction <= 0.005 return
+    const accent = sit.ParseRgba(if fraction >= 0.9 { "#e01b24" } else { sinty.CurrentAccentHex() }) else { return }
+    canvas.SetSourceRgba(accent.Red, accent.Green, accent.Blue, accent.Alpha)
+    const start = 0.0 - pi / 2.0
+    canvas.Arc(x, y, radius, start, start + 2.0 * pi * smaller(1.0, fraction))
+    canvas.Stroke()
+}
+
+fn newFreeSpaceWidget(columns i32) sit.WidgetRef {
+    const box = sit.NewBox(.Vertical, 0)
+    box.AddCssClass("overview-widget-card")
+    box.SetHexpand(true)
+    box.SetVexpand(true)
+    const content = sit.NewBox(.Horizontal, 6)
+    content.SetHexpand(true)
+    content.SetVexpand(true)
+    content.SetMarginStart(8)
+    content.SetMarginEnd(8)
+    content.SetMarginTop(8)
+    content.SetMarginBottom(8)
+    content.SetHomogeneous(true)
+    box.Append(content)
+    const timer = sinty.NewSharedCounter(0)
+    const running = timer.Clone()
+    discard box.OnMap(fn() void capture(content, $running, columns) {
+        refresh(content, columns)
+        if running.Get() != 0 return
+        const shown = content
+        const id = sit.AddTimeoutSeconds(sit.PriorityDefault(), 120, fn() bool capture(shown, columns) {
+            refresh(shown, columns)
+            true
+        })
+        const number = i32.From(id) else { return }
+        running.Set(number)
+    })
+    discard box.OnUnmap(fn() void capture($timer) { stopTimer(timer) })
+    box.AsWidget()
+}
+
+fn stopTimer(timer sinty.SharedCounter) void {
+    const id = u32.From(timer.Get()) else { return }
+    timer.Set(0)
+    if id != 0 { discard sit.RemoveSource(id) }
+}
+
+fn refresh(content sit.Box, columns i32) void {
+    while true {
+        const child = content.GetFirstChild() else { break }
+        content.Remove(child)
+    }
+    const volumes = allVolumes()
+    const most = if columns >= 2 { 3 * columns / 2 } else { 1 }
+    var index = 0
+    while index < volumes.Len() && index < most {
+        content.Append(volumeTile(col.At(volumes, index), columns < 2))
+        index += 1
+    }
+}
+
+fn caption(value String) sit.Label {
+    const label = sit.NewLabel(value)
+    label.AddCssClass("caption")
+    label.SetEllipsize(.End)
+    label.SetMaxWidthChars(10)
+    label
+}
+
+fn volumeTile(volume Volume, single bool) sit.Button {
+    const free = gio.FormatSize(volume.free)
+    const button = sit.NewButton()
+    button.SetHasFrame(false)
+    button.AddCssClass("flat")
+    button.SetTooltipText(i18n.Fill3(tr("%s: %s free of %s"), volume.label, free, gio.FormatSize(volume.total)))
+    const box = sit.NewBox(.Vertical, 2)
+    const overlay = sit.NewOverlay()
+    overlay.SetVexpand(true)
+    const ring = newSpaceRing(volume.usedFraction())
+    const side = if single { 56 } else { 44 }
+    ring.SetSizeRequest(side, side)
+    overlay.SetChild(ring)
+    const percent = sit.NewLabel(format.I64(reals.Whole(volume.usedFraction() * 100.0 + 0.5)) + "%")
+    percent.AddCssClass(if single { "heading" } else { "caption-heading" })
+    percent.SetHalign(.Center)
+    percent.SetValign(.Center)
+    overlay.AddOverlay(percent)
+    box.Append(overlay)
+    const left = i18n.Fill1(tr("%s free"), free)
+    if single {
+        box.Append(caption(left))
+    } else {
+        box.Append(caption(volume.label))
+        const line = caption(left)
+        line.AddCssClass("dim-label")
+        box.Append(line)
+    }
+    button.SetChild(box)
+    const path = text.Copy(volume.path)
+    discard button.OnClicked(fn() void capture($path) { openVolume(path) })
+    button
+}
+
+fn openVolume(path String) void {
+    match gio.NewDesktopAppInfo("dev.sinty.usage.desktop") {
+        Some(_): {}
+        None: { return }
+    }
+    const problem = sinty.LaunchDesktopAppWithUri("dev.sinty.usage", gio.LocalFileUri(path))
+    if problem != "" { sit.Warning("", "Free space widget: " + problem) }
+}

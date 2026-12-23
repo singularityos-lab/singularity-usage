@@ -63,6 +63,31 @@ else
   )
 endif
 
+foundation_widget = get_option('foundation_widget')
+
+if not get_option('legacy_vala') and foundation_widget == ''
+  widget_bundle = custom_target('widget-bundle',
+    output: 'widget-bundle',
+    command: [find_program('foundationc'), 'build-library', meson.current_source_dir() / 'widget',
+              '--backend', 'llvm', '--kind', 'shared', '-o', '@OUTPUT@'],
+    build_always_stale: true
+  )
+  custom_target('widget-module',
+    input: widget_bundle,
+    output: 'libsingularity-usage-widget.so',
+    command: ['cp', '@INPUT@' / 'lib' / 'libsingularity_usage_widget.so', '@OUTPUT@'],
+    build_by_default: true,
+    install: true,
+    install_dir: get_option('libdir') / 'singularity' / 'widgets'
+  )
+elif not get_option('legacy_vala')
+  install_data(foundation_widget,
+    rename: 'libsingularity-usage-widget.so',
+    install_mode: 'rwxr-xr-x',
+    install_dir: get_option('libdir') / 'singularity' / 'widgets'
+  )
+endif
+
 install_data('widget/dev.sinty.usage.free-space.widget',
   install_dir: get_option('datadir') / 'singularity' / 'widgets'
 )

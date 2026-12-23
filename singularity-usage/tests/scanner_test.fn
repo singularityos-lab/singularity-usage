@@ -1,6 +1,7 @@
 package main
 
 import sit.gio as gio
+import std.bytes
 import std.fs
 import std.text
 import texts
@@ -16,7 +17,7 @@ fn sizedText(size u64) String {
 }
 
 fn writeSized(path String, size u64) void {
-    match gio.FileSetContents(path, sizedText(size)) {
+    match gio.FileSetContents(path, bytes.FromText(sizedText(size))) {
         Ok: {}
         Err(problem): panic(problem.Message)
     }
@@ -47,7 +48,7 @@ test "a scan sums folders, counts hard links once and sorts by size" {
     writeSized(root + "/big/deep/b.bin", 300000)
     writeSized(root + "/small/c.bin", 5000)
     linkFile(root + "/big/a.bin", root + "/link", true)
-    linkFile(root + "/big/a.bin", root + "/small/hard.bin", false)
+    linkFile(root + "/small/c.bin", root + "/small/hard.bin", false)
     var tree = scanSync(root)
     expect(tree.ChildCount(0) == 3)
     const big = tree.First(0)
