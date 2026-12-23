@@ -1,0 +1,353 @@
+package main
+
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.fs
+import std.text
+import sinty
+
+struct nodeRecord {
+    name String
+    parent i32
+    first i32
+    next i32
+    count i32
+    size i64
+    files i64
+    isDir bool
+    unreadable bool
+}
+
+struct nodeSize implements col.Cloner<nodeSize> {
+    node i32
+    size i64
+
+    fn Clone(self) nodeSize { nodeSize { node = self.node size = self.size } }
+}
+
+/// The folders and files a scan found, each one named by its index; the root is 0.
+struct Tree {
+    nodes col.Vec<nodeRecord>
+
+    fn add(&self, name String, parent i32, isDir bool) i32 {
+        const index = self.nodes.Len()
+        self.nodes.Push(nodeRecord {
+            name = text.Copy(name) parent = parent first = -1 next = -1 count = 0 size = 0 files = 0 isDir = isDir unreadable = false
+        })
+        index
+    }
+
+    fn Name(self, node i32) String { readNode<String>(self, node, "", fn(record nodeRecord) String { text.Copy(record.name) }) }
+
+    fn Parent(self, node i32) i32 { readNode<i32>(self, node, -1, fn(record nodeRecord) i32 { record.parent }) }
+
+    fn Size(self, node i32) i64 { readNode<i64>(self, node, 0, fn(record nodeRecord) i64 { record.size }) }
+
+    fn Files(self, node i32) i64 { readNode<i64>(self, node, 0, fn(record nodeRecord) i64 { record.files }) }
+
+    fn IsDir(self, node i32) bool { readNode<bool>(self, node, false, fn(record nodeRecord) bool { record.isDir }) }
+
+    fn Unreadable(self, node i32) bool { readNode<bool>(self, node, false, fn(record nodeRecord) bool { record.unreadable }) }
+
+    fn ChildCount(self, node i32) i32 { readNode<i32>(self, node, 0, fn(record nodeRecord) i32 { record.count }) }
+
+    /// The biggest child, or -1.
+    fn First(self, node i32) i32 { readNode<i32>(self, node, -1, fn(record nodeRecord) i32 { record.first }) }
+
+    /// The next smaller sibling, or -1.
+    fn Next(self, node i32) i32 { readNode<i32>(self, node, -1, fn(record nodeRecord) i32 { record.next }) }
+
+    fn Path(self, node i32) String {
+        const parent = self.Parent(node)
+        if parent < 0 return self.Name(node)
+        gio.BuildFilename(self.Path(parent), self.Name(node))
+    }
+
+    fn Rename(&self, node i32, name String) void {
+        self.nodes.Edit(node, fn(&record nodeRecord) void capture(name) { record.name = text.Copy(name) })
+    }
+
+    fn grow(&self, node i32, size i64, files i64) void {
+        self.nodes.Edit(node, fn(&record nodeRecord) void capture(size, files) {
+            record.size += size
+            record.files += files
+        })
+    }
+
+    /// Links children under their parent, the biggest first.
+    fn link(&self, node i32, &children col.Vec<nodeSize>) void {
+        children.Sort(fn(a nodeSize, b nodeSize) i32 {
+            if a.size > b.size return -1
+            if a.size < b.size return 1
+            0
+        })
+        const count = children.Len()
+        var following = -1
+        var index = count - 1
+        while index >= 0 {
+            const child = col.At(children, index)
+            self.nodes.Edit(child.node, fn(&record nodeRecord) void capture(following) { record.next = following })
+            following = child.node
+            index -= 1
+        }
+        self.nodes.Edit(node, fn(&record nodeRecord) void capture(following, count) {
+            record.first = following
+            record.count = count
+        })
+    }
+
+    /// Takes a node out and lowers the size of every folder above it.
+    fn Remove(&self, node i32) void {
+        const parent = self.Parent(node)
+        if parent < 0 return
+        const next = self.Next(node)
+        var before = -1
+        var at = self.First(parent)
+        while at >= 0 && at != node {
+            before = at
+            at = self.Next(at)
+        }
+        if at != node return
+        if before < 0 {
+            self.nodes.Edit(parent, fn(&record nodeRecord) void capture(next) { record.first = next })
+        }
+        if before >= 0 {
+            self.nodes.Edit(before, fn(&record nodeRecord) void capture(next) { record.next = next })
+        }
+        self.nodes.Edit(parent, fn(&record nodeRecord) void { record.count -= 1 })
+        const size = self.Size(node)
+        const files = self.Files(node)
+        var above = parent
+        while above >= 0 {
+            self.grow(above, -size, -files)
+            above = self.Parent(above)
+        }
+    }
+}
+
+fn readNode<T>(tree Tree, node i32, $fallback T, read fn(nodeRecord) T) T {
+    var found = fallback
+    tree.nodes.Visit(node, fn(record nodeRecord) void capture(read, &found) { found = read(record) })
+    found
+}
+
+fn newTree() Tree { Tree { nodes = col.NewVec<nodeRecord>() } }
+
+/// A tree that holds only its root folder.
+fn emptyTree(path String) Tree {
+    var tree = newTree()
+    discard tree.add(path, -1, true)
+    tree
+}
+
+struct scanReport {
+    id u64
+    dispatcher sit.UiDispatcher
+    last i64
+}
+
+fn stopAsked(stop Option<concurrent.Cancellation>) bool {
+    match stop {
+        Some(token): token.IsRequested()
+        None: false
+    }
+}
+
+struct scanWork {
+    tree Tree
+    stop Option<concurrent.Cancellation>
+    report Option<scanReport>
+    bytes i64
+    files i64
+    seen col.Map<bool>
+    device u64
+
+    fn cancelled(self) bool {
+        stopAsked(self.stop)
+    }
+
+    fn tell(&self, current String) void {
+        const bytes = self.bytes
+        const files = self.files
+        const taken = replace self.report with .None
+        const held = taken else { return }
+        var report = held
+        const now = gio.GetMonotonicTime()
+        if now - report.last >= 50000 {
+            report.last = now
+            const id = report.id
+            const path = text.Copy(current)
+            report.dispatcher.Post(fn() void capture(id, bytes, files, $path) { scanMoved(id, bytes, files, path) })
+        }
+        self.report = .Some($report)
+    }
+
+    fn scan(&self, path String, parent i32, name String) i32 {
+        const node = self.tree.add(name, parent, true)
+        if self.cancelled() return node
+        self.tell(path)
+        const opened = fs.OpenDir(path) else {
+            self.tree.nodes.Edit(node, fn(&record nodeRecord) void { record.unreadable = true })
+            return node
+        }
+        var directory = opened
+        var children = col.NewVec<nodeSize>()
+        while true {
+            const entry = directory.Next() else { break }
+            const child = entry else { break }
+            if child == "." || child == ".." continue
+            self.visit(path, node, child, &children)
+            if self.cancelled() break
+        }
+        discard directory.Close()
+        self.tree.link(node, &children)
+        node
+    }
+
+    fn visit(&self, path String, node i32, name String, &children col.Vec<nodeSize>) void {
+        const full = if path == "/" { "/" + name } else { path + "/" + name }
+        const info = gio.Lstat(full) else { return }
+        if (info.Mode & 61440) == 16384 {
+            if info.Dev != self.device return
+            const folder = self.scan(full, node, name)
+            const size = self.tree.Size(folder)
+            children.Push(nodeSize { node = folder size = size })
+            self.tree.grow(node, size, self.tree.Files(folder))
+            return
+        }
+        if info.Nlink > 1 {
+            const key = format.U64(info.Dev) + ":" + format.U64(info.Ino)
+            if self.seen.Has(key) return
+            self.seen.Set(key, true)
+        }
+        const blocks = i64.From(info.Blocks) else { 0 }
+        const used = blocks * 512
+        const leaf = self.tree.add(name, node, false)
+        self.tree.grow(leaf, used, 1)
+        children.Push(nodeSize { node = leaf size = used })
+        self.tree.grow(node, used, 1)
+        self.bytes += used
+        self.files += 1
+    }
+}
+
+fn runScan(path String, $stop Option<concurrent.Cancellation>, $report Option<scanReport>) scanWork {
+    var work = scanWork {
+        tree = newTree() stop = $stop report = $report bytes = 0 files = 0 seen = col.NewMap<bool>() device = 0
+    }
+    match gio.Lstat(path) {
+        Ok(info): { work.device = info.Dev }
+        Err(_): {}
+    }
+    discard work.scan(path, -1, path)
+    work
+}
+
+/// Scans a folder and waits for the result.
+fn scanSync(path String) Tree {
+    const scanWork { tree stop report bytes files seen device } = runScan(path, .None, .None)
+    discard stop
+    discard report
+    discard bytes
+    discard files
+    discard seen
+    discard device
+    tree
+}
+
+struct scanRun {
+    source concurrent.CancellationSource
+    progress Option<fn(i64, i64, String) void>
+    finished Option<fn($Tree, bool) void>
+    bytes i64
+    files i64
+    current String
+    timer u32
+}
+
+@threadlocal
+var scanRuns col.Map<scanRun> = col.NewMap<scanRun>()
+
+fn editScan(id u64, change fn(&scanRun) void) bool {
+    scanRuns.Edit(fn(&runs col.Map<scanRun>) bool capture(id, change) { runs.Edit(format.U64(id), change) })
+}
+
+fn scanMoved(id u64, bytes i64, files i64, current String) void {
+    discard editScan(id, fn(&run scanRun) void capture(bytes, files, current) {
+        run.bytes = bytes
+        run.files = files
+        run.current = text.Copy(current)
+    })
+}
+
+fn scanTick(id u64) bool {
+    var progress Option<fn(i64, i64, String) void> = .None
+    var bytes i64 = 0
+    var files i64 = 0
+    var current = ""
+    const live = editScan(id, fn(&run scanRun) void capture(&progress, &bytes, &files, &current) {
+        progress = replace run.progress with .None
+        bytes = run.bytes
+        files = run.files
+        current = text.Copy(run.current)
+    })
+    if !live return false
+    const handler = progress else { return true }
+    handler(bytes, files, current)
+    var back Option<fn(i64, i64, String) void> = .Some($handler)
+    discard editScan(id, fn(&run scanRun) void capture(&back) { run.progress = replace back with .None })
+    true
+}
+
+fn scanFinished(id u64, $tree Tree) void {
+    discard editScan(id, fn(&run scanRun) void { run.current = "" })
+    discard scanTick(id)
+    const removed = scanRuns.Edit(fn(&runs col.Map<scanRun>) Option<scanRun> capture(id) { runs.Remove(format.U64(id)) })
+    const run = removed else { return }
+    const scanRun { source progress finished bytes files current timer } = run
+    discard progress
+    discard bytes
+    discard files
+    discard current
+    discard sit.RemoveSource(timer)
+    const handler = finished else { return }
+    handler($tree, source.IsCancellationRequested())
+}
+
+/// Stops a scan; it still finishes, as a cancelled one.
+fn cancelScan(id u64) void {
+    discard editScan(id, fn(&run scanRun) void { run.source.Cancel() })
+}
+
+/// Scans a folder on a worker thread and returns the number of the scan for cancelScan. Progress
+/// gets the bytes, the files and the folder being read; finished gets the tree and whether the
+/// scan was cancelled.
+fn startScan(path String, $progress fn(i64, i64, String) void, $finished fn($Tree, bool) void) u64 {
+    const id = sinty.NewStateId()
+    const source = concurrent.NewCancellationSource()
+    const token = source.Token()
+    const timer = sit.AddTimeout(sit.PriorityDefault(), 150, fn() bool capture(id) { scanTick(id) })
+    var pending Option<scanRun> = .Some(scanRun {
+        source = $source progress = .Some($progress) finished = .Some($finished) bytes = 0 files = 0 current = "" timer = timer
+    })
+    scanRuns.Edit(fn(&runs col.Map<scanRun>) void capture(id, &pending) {
+        const run = replace pending with .None else { return }
+        runs.Set(format.U64(id), $run)
+    })
+    const folder = text.Copy(path)
+    const dispatcher = sit.GetUiDispatcher()
+    discard sinty.RunForResult<Tree>(fn() Tree capture($folder, $token, $dispatcher, id) {
+        const reporter = scanReport { id = id dispatcher = dispatcher.Clone() last = 0 }
+        const scanWork { tree stop report bytes files seen device } = runScan(folder, .Some(token.Clone()), .Some($reporter))
+        discard stop
+        discard report
+        discard seen
+        discard device
+        dispatcher.Post(fn() void capture(id, bytes, files) { scanMoved(id, bytes, files, "") })
+        tree
+    }, fn($tree Tree) void capture(id) { scanFinished(id, $tree) })
+    id
+}

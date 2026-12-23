@@ -1,0 +1,304 @@
+package main
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sinty.services as services
+import sit.gio as gio
+import std.json as parsed
+import std.text
+import texts
+
+fn trimmedArgument(&arguments parsed.Object, key String) String { texts.Trim(sinty.AgentText(&arguments, key)) }
+
+/// Turns a path argument into an absolute folder path, or answers the call with the reason it cannot be used.
+fn resolveFolder(call sinty.AgentCall, path String) Option<String> {
+    var folder = if path == "" { gio.HomeDirectory() } else { text.Copy(path) }
+    if text.StartsWith(folder, "~/") || folder == "~" {
+        folder = gio.HomeDirectory() + texts.Slice(folder, 1, text.ByteLen(folder))
+    }
+    if !gio.PathIsAbsolute(folder) {
+        sinty.FailIntent(call, .InvalidArgument, "path must be absolute")
+        return .None
+    }
+    folder = gio.CanonicalizeFilename(folder, .None)
+    if !gio.FileTest(folder, gio.FileTestIsDir()) {
+        sinty.FailIntent(call, .NotFound, "no folder " + folder)
+        return .None
+    }
+    .Some(folder)
+}
+
+fn writeTree(&writer json.Writer, tree Tree, node i32, depth i32, limit i32) void {
+    writer.BeginObject()
+    writer.SetMemberName("path")
+    writer.AddStringValue(tree.Path(node))
+    writer.SetMemberName("size_bytes")
+    writer.AddIntValue(tree.Size(node))
+    writer.SetMemberName("size")
+    writer.AddStringValue(sizeText(tree.Size(node)))
+    if tree.IsDir(node) {
+        writer.SetMemberName("files")
+        writer.AddIntValue(tree.Files(node))
+    }
+    if tree.Unreadable(node) {
+        writer.SetMemberName("unreadable")
+        writer.AddBooleanValue(true)
+    }
+    if tree.IsDir(node) && depth > 0 && tree.ChildCount(node) > 0 {
+        writer.SetMemberName("largest")
+        writer.BeginArray()
+        var written = 0
+        var child = tree.First(node)
+        while child >= 0 && written < limit {
+            writeTree(&writer, tree, child, depth - 1, limit)
+            child = tree.Next(child)
+            written += 1
+        }
+        writer.EndArray()
+    }
+    writer.EndObject()
+}
+
+/// Lists every file of a tree, the biggest first.
+fn largestFiles(tree Tree) col.Vec<nodeSize> {
+    var files = col.NewVec<nodeSize>()
+    collectFiles(tree, 0, &files)
+    files.Sort(fn(a nodeSize, b nodeSize) i32 {
+        if a.size > b.size return -1
+        if a.size < b.size return 1
+        0
+    })
+    files
+}
+
+fn collectFiles(tree Tree, node i32, &files col.Vec<nodeSize>) void {
+    var child = tree.First(node)
+    while child >= 0 {
+        if tree.IsDir(child) {
+            collectFiles(tree, child, &files)
+        } else {
+            files.Push(nodeSize { node = child size = tree.Size(child) })
+        }
+        child = tree.Next(child)
+    }
+}
+
+fn answerDisks(call sinty.AgentCall) void {
+    var writer = json.NewWriter(false)
+    writer.BeginArray()
+    var roots = texts.NewList()
+    roots.Append("/")
+    roots.Append(gio.HomeDirectory())
+    const mounts = services.VolumeMonitorDefault().Mounts()
+    var index = 0
+    while index < mounts.Len() {
+        roots.Append(text.Copy(col.At(mounts, index).Path))
+        index += 1
+    }
+    var seen = texts.NewList()
+    index = 0
+    while index < roots.Len() {
+        const root = roots.At(index)
+        index += 1
+        const info = gio.QueryFilesystemInfo(root) else { continue }
+        if seen.Contains(root) continue
+        seen.Append(text.Copy(root))
+        if info.Size == 0 continue
+        writer.BeginObject()
+        writer.SetMemberName("mount")
+        writer.AddStringValue(root)
+        if info.Type != "" {
+            writer.SetMemberName("type")
+            writer.AddStringValue(info.Type)
+        }
+        writer.SetMemberName("size")
+        writer.AddStringValue(gio.FormatSize(info.Size))
+        writer.SetMemberName("free")
+        writer.AddStringValue(gio.FormatSize(info.Free))
+        writer.SetMemberName("used_percent")
+        writer.AddIntValue(i64.From(sinty.RoundToInt(100.0 * reals.OfUnsigned(info.Size - info.Free) / reals.OfUnsigned(info.Size))))
+        writer.EndObject()
+    }
+    writer.EndArray()
+    sinty.ReplyIntent(call, writer.Text())
+}
+
+fn answerScan(host sinty.AppHost, call sinty.AgentCall) void {
+    var arguments = sinty.AgentArguments(call)
+    const folder = resolveFolder(call, trimmedArgument(&arguments, "path")) else { return }
+    const depth = i32.From(sinty.AgentNumber(&arguments, "depth", 2, 1, 4)) else { 2 }
+    const limit = i32.From(sinty.AgentNumber(&arguments, "limit", 8, 1, 50)) else { 8 }
+    const kept = sinty.KeepAgentCall(call)
+    host.Hold()
+    discard startScan(folder, fn(bytes i64, files i64, path String) void {
+        discard bytes
+        discard files
+        discard path
+    }, fn($tree Tree, cancelled bool) void capture(host, $kept, depth, limit) {
+        discard cancelled
+        var writer = json.NewWriter(false)
+        writeTree(&writer, tree, 0, depth, limit)
+        sinty.ReplyIntent(kept, writer.Text())
+        host.Release()
+    })
+}
+
+fn answerLargest(host sinty.AppHost, call sinty.AgentCall) void {
+    var arguments = sinty.AgentArguments(call)
+    const folder = resolveFolder(call, trimmedArgument(&arguments, "path")) else { return }
+    const limit = i32.From(sinty.AgentNumber(&arguments, "limit", 20, 1, 100)) else { 20 }
+    const kept = sinty.KeepAgentCall(call)
+    const root = text.Copy(folder)
+    host.Hold()
+    discard startScan(folder, fn(bytes i64, files i64, path String) void {
+        discard bytes
+        discard files
+        discard path
+    }, fn($tree Tree, cancelled bool) void capture(host, $kept, $root, limit) {
+        discard cancelled
+        const files = largestFiles(tree)
+        var writer = json.NewWriter(false)
+        writer.BeginObject()
+        writer.SetMemberName("folder")
+        writer.AddStringValue(root)
+        writer.SetMemberName("total")
+        writer.AddStringValue(sizeText(tree.Size(0)))
+        writer.SetMemberName("files")
+        writer.BeginArray()
+        var index = 0
+        while index < files.Len() && index < limit {
+            const file = col.At(files, index)
+            writer.BeginObject()
+            writer.SetMemberName("path")
+            writer.AddStringValue(tree.Path(file.node))
+            writer.SetMemberName("size_bytes")
+            writer.AddIntValue(file.size)
+            writer.SetMemberName("size")
+            writer.AddStringValue(sizeText(file.size))
+            writer.EndObject()
+            index += 1
+        }
+        writer.EndArray()
+        writer.EndObject()
+        sinty.ReplyIntent(kept, writer.Text())
+        host.Release()
+    })
+}
+
+struct trashOutcome {
+    problem String
+    size i64
+}
+
+fn trashOnWorker(path String) trashOutcome {
+    var size i64 = 0
+    if gio.FileTest(path, gio.FileTestIsDir()) {
+        size = scanSync(path).Size(0)
+    } else {
+        match gio.Lstat(path) {
+            Ok(info): {
+                const blocks = i64.From(info.Blocks) else { 0 }
+                size = blocks * 512
+            }
+            Err(_): {}
+        }
+    }
+    match gio.FileTrash(path) {
+        Ok: {}
+        Err(problem): { return trashOutcome { problem = text.Copy(problem.Message) size = size } }
+    }
+    if entryExists(path) return trashOutcome { problem = path + " is still there" size = size }
+    trashOutcome { problem = "" size = size }
+}
+
+fn entryExists(path String) bool {
+    match gio.Lstat(path) {
+        Ok(info): {
+            discard info
+            true
+        }
+        Err(_): false
+    }
+}
+
+fn answerTrash(host sinty.AppHost, call sinty.AgentCall) void {
+    var arguments = sinty.AgentArguments(call)
+    var raw = trimmedArgument(&arguments, "path")
+    if raw == "" {
+        sinty.FailIntent(call, .InvalidArgument, "give the path to move to the Trash")
+        return
+    }
+    const home = gio.HomeDirectory()
+    if text.StartsWith(raw, "~/") { raw = home + texts.Slice(raw, 1, text.ByteLen(raw)) }
+    const path = gio.CanonicalizeFilename(raw, .None)
+    if !text.StartsWith(path, home + "/") {
+        sinty.FailIntent(call, .PermissionDenied, "only files inside the home folder can be moved to the Trash here")
+        return
+    }
+    const relative = texts.Slice(path, text.ByteLen(home) + 1, text.ByteLen(path))
+    if relative == "" || text.StartsWith(relative, ".local/share/Trash") {
+        sinty.FailIntent(call, .PermissionDenied, path + " cannot be moved to the Trash")
+        return
+    }
+    if !entryExists(path) {
+        sinty.FailIntent(call, .NotFound, "nothing at " + path)
+        return
+    }
+    const kept = sinty.KeepAgentCall(call)
+    const target = text.Copy(path)
+    host.Hold()
+    discard sinty.RunWithResult<trashOutcome>(fn() trashOutcome capture($target) { trashOnWorker(target) },
+        fn(outcome trashOutcome) void capture(host, $kept, $path) {
+            if outcome.problem != "" {
+                sinty.FailIntent(kept, .Failed, outcome.problem)
+                host.Release()
+                return
+            }
+            var writer = json.NewWriter(false)
+            writer.BeginObject()
+            writer.SetMemberName("moved_to_trash")
+            writer.AddStringValue(path)
+            writer.SetMemberName("size")
+            writer.AddStringValue(sizeText(outcome.size))
+            writer.SetMemberName("note")
+            writer.AddStringValue("the space comes back once the Trash is emptied")
+            writer.SetMemberName("undo")
+            writer.AddStringValue("restore it from the Trash")
+            writer.EndObject()
+            sinty.ReplyIntent(kept, writer.Text())
+            host.Release()
+        })
+}
+
+fn installIntents(host sinty.AppHost) void {
+    host.AddIntent(
+        "usage_disks",
+        "How full each mounted disk is: size, used and free space.",
+        "{\"type\":\"object\",\"properties\":{}}",
+        .Read,
+        fn(call sinty.AgentCall) void { answerDisks(call) }
+    )
+    host.AddIntent(
+        "usage_scan",
+        "What takes the space in a folder (the home folder when path is left out): its biggest subfolders and files, a few levels deep.",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"depth\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}}}",
+        .Read,
+        fn(call sinty.AgentCall) void capture(host) { answerScan(host, call) }
+    )
+    host.AddIntent(
+        "usage_largest_files",
+        "The largest single files inside a folder and all its subfolders.",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}",
+        .Read,
+        fn(call sinty.AgentCall) void capture(host) { answerLargest(host, call) }
+    )
+    host.AddIntent(
+        "usage_move_to_trash",
+        "Move a file or folder inside the home folder to the Trash to free space once the Trash is emptied.",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}",
+        .Undoable,
+        fn(call sinty.AgentCall) void capture(host) { answerTrash(host, call) }
+    )
+}

@@ -1,0 +1,93 @@
+package main
+
+import sit.gio as gio
+import std.fs
+import std.text
+import texts
+
+extern c fn nativeSymlink(target *const u8, path *const u8) i32 as symlink
+
+extern c fn nativeLink(target *const u8, path *const u8) i32 as link
+
+fn sizedText(size u64) String {
+    var data = "0123456789abcdef"
+    while text.ByteLen(data) < size { data = data + data }
+    texts.Slice(data, 0, size)
+}
+
+fn writeSized(path String, size u64) void {
+    match gio.FileSetContents(path, sizedText(size)) {
+        Ok: {}
+        Err(problem): panic(problem.Message)
+    }
+}
+
+fn makeFolder(path String) void {
+    match fs.CreateDirectory(path) {
+        Ok: {}
+        Err(problem): panic("cannot create " + path)
+    }
+}
+
+fn linkFile(target String, path String, symbolic bool) void {
+    const from = texts.NewCText(target)
+    const to = texts.NewCText(path)
+    var made i32 = -1
+    // SAFETY: both names are NUL terminated and live across the call.
+    unsafe { made = if symbolic { nativeSymlink(from.Pointer(), to.Pointer()) } else { nativeLink(from.Pointer(), to.Pointer()) } }
+    expect(made == 0)
+}
+
+test "a scan sums folders, counts hard links once and sorts by size" {
+    const root = fs.CreateTempDirectory(".", "usage-test-") else { panic("no temporary folder") }
+    makeFolder(root + "/big")
+    makeFolder(root + "/small")
+    makeFolder(root + "/big/deep")
+    writeSized(root + "/big/a.bin", 400000)
+    writeSized(root + "/big/deep/b.bin", 300000)
+    writeSized(root + "/small/c.bin", 5000)
+    linkFile(root + "/big/a.bin", root + "/link", true)
+    linkFile(root + "/big/a.bin", root + "/small/hard.bin", false)
+    var tree = scanSync(root)
+    expect(tree.ChildCount(0) == 3)
+    const big = tree.First(0)
+    expect(tree.Name(big) == "big")
+    expect(tree.Files(big) == 2)
+    expect(tree.Files(0) == 4)
+    expect(tree.Size(big) >= 700000 && tree.Size(big) < 760000)
+    expect(tree.Size(0) < 800000)
+    const first = tree.First(big)
+    expect(tree.IsDir(first) || tree.Name(first) == "a.bin")
+    expect(tree.Parent(first) == big)
+    expect(text.StartsWith(tree.Path(first), root))
+    expect(findFolder(tree, root + "/big/deep") >= 0)
+    expect(tree.Name(findFolder(tree, root + "/big/deep/gone")) == "deep")
+    expect(findFolder(tree, "/elsewhere") == -1)
+    const files = tree.Files(0)
+    const size = tree.Size(0) - tree.Size(first)
+    tree.Remove(first)
+    expect(tree.Files(0) == files - 1)
+    expect(tree.Size(0) == size)
+    expect(tree.ChildCount(big) == 1)
+    cleanTree(root)
+}
+
+fn cleanTree(root String) void {
+    const files = texts.Split("big/a.bin big/deep/b.bin small/c.bin small/hard.bin link", 32)
+    var index = 0
+    while index < files.Len() {
+        discard fs.RemoveFile(root + "/" + files.At(index))
+        index += 1
+    }
+    discard fs.RemoveEmptyDirectory(root + "/big/deep")
+    discard fs.RemoveEmptyDirectory(root + "/big")
+    discard fs.RemoveEmptyDirectory(root + "/small")
+    discard fs.RemoveEmptyDirectory(root)
+}
+
+test "digits are written in groups of three" {
+    expect(groupDigits(0) == "0")
+    expect(groupDigits(999) == "999")
+    expect(groupDigits(1000) == "1,000")
+    expect(groupDigits(1234567) == "1,234,567")
+}

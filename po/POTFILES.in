@@ -1,4 +1,3 @@
-src/app.vala
-src/window.vala
-src/rings.vala
-widget/free_space_widget.vala
+singularity-usage/src/app.fn
+singularity-usage/src/rings.fn
+singularity-usage/src/window.fn

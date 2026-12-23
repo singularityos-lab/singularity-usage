@@ -1,0 +1,870 @@
+package main
+
+import gvariant
+import reals
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+import texts
+
+/// A folder that can be scanned, with the space of its file system.
+struct Location implements col.Cloner<Location> {
+    path String
+    label String
+    icon String
+    total u64
+    free u64
+
+    fn Clone(self) Location {
+        Location { path = text.Copy(self.path) label = text.Copy(self.label) icon = text.Copy(self.icon) total = self.total free = self.free }
+    }
+}
+
+fn newLocation(path String, label String, icon String) Location {
+    var total u64 = 0
+    var free u64 = 0
+    match gio.QueryFilesystemInfo(path) {
+        Some(info): {
+            total = info.Size
+            free = info.Free
+        }
+        None: {}
+    }
+    Location { path = text.Copy(path) label = text.Copy(label) icon = text.Copy(icon) total = total free = free }
+}
+
+fn homeLocation() Location { newLocation(gio.HomeDirectory(), tr("Home"), "user-home-symbolic") }
+
+fn systemLocation() Location { newLocation("/", tr("System"), "drive-harddisk-system-symbolic") }
+
+fn copyLocation(location Option<Location>) Option<Location> {
+    match location {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn readTree(tree Option<Tree>, current i32, read fn(Tree, i32) void) void {
+    match tree {
+        Some(found): { if current >= 0 { read(found, current) } }
+        None: {}
+    }
+}
+
+struct locationRow implements col.Cloner<locationRow> {
+    path String
+    row sinty.SidebarRow
+
+    fn Clone(self) locationRow { locationRow { path = text.Copy(self.path) row = self.row } }
+}
+
+struct usageState {
+    locations col.Vec<Location>
+    rows col.Vec<locationRow>
+    scan u64
+    mark u64
+    tree Option<Tree>
+    current i32
+    location Option<Location>
+    listed col.Vec<i32>
+    restoring Option<String>
+    ready col.Vec<u64>
+}
+
+@threadlocal
+var usageWindows col.Map<usageState> = col.NewMap<usageState>()
+
+@threadlocal
+var usageShown col.Map<UsageWindow> = col.NewMap<UsageWindow>()
+
+/// The window of the application: the places on the side, then the welcome page, the scan or its result.
+struct UsageWindow implements col.Cloner<UsageWindow> {
+    Shell sinty.AppWindow
+    id u64
+    host sinty.AppHost
+    sidebar sinty.AppSidebar
+    stack sit.Stack
+    scanningPage sinty.StatusPage
+    scanBar sit.ProgressBar
+    scanDetail sit.Label
+    chart RingChart
+    list sit.ListBox
+    listTitle sit.Label
+    hoverLabel sit.Label
+    pathBubble sit.Button
+    upBubble sit.Button
+    rescanBubble sit.Button
+
+    fn Clone(self) UsageWindow {
+        UsageWindow {
+            Shell = self.Shell id = self.id host = self.host sidebar = self.sidebar stack = self.stack
+            scanningPage = self.scanningPage scanBar = self.scanBar scanDetail = self.scanDetail chart = self.chart
+            list = self.list listTitle = self.listTitle hoverLabel = self.hoverLabel pathBubble = self.pathBubble
+            upBubble = self.upBubble rescanBubble = self.rescanBubble
+        }
+    }
+
+    fn mutate(self, change fn(&usageState) void) void {
+        const key = format.U64(self.id)
+        usageWindows.Edit(fn(&states col.Map<usageState>) void capture(key, change) { discard states.Edit(key, change) })
+    }
+
+    fn withTree(self, read fn(Tree, i32) void) void {
+        self.mutate(fn(&state usageState) void capture(read) {
+            readTree(state.tree, state.current, read)
+        })
+    }
+
+    fn currentNode(self) i32 {
+        var node = -1
+        self.withTree(fn(tree Tree, current i32) void capture(&node) {
+            discard tree.Size(current)
+            node = current
+        })
+        node
+    }
+
+    fn currentParent(self) i32 {
+        var node = -1
+        self.withTree(fn(tree Tree, current i32) void capture(&node) { node = tree.Parent(current) })
+        node
+    }
+
+    fn nodePath(self, node i32) String {
+        var path = ""
+        self.withTree(fn(tree Tree, current i32) void capture(node, &path) {
+            discard current
+            path = tree.Path(node)
+        })
+        path
+    }
+
+    fn currentLocation(self) Option<Location> {
+        var location Option<Location> = .None
+        self.mutate(fn(&state usageState) void capture(&location) {
+            location = copyLocation(state.location)
+        })
+        location
+    }
+
+    fn goUp(self) void {
+        const parent = self.currentParent()
+        if parent >= 0 { self.showNode(parent) }
+    }
+
+    fn openCurrent(self) void {
+        const node = self.currentNode()
+        if node >= 0 { self.openInFiles(node) }
+    }
+
+    fn rescan(self) void {
+        const location = self.currentLocation() else { return }
+        self.startScan(location)
+    }
+
+    fn stop(self) void {
+        var scan u64 = 0
+        self.mutate(fn(&state usageState) void capture(&scan) { scan = state.scan })
+        if scan != 0 { cancelScan(scan) }
+    }
+
+    fn copyPath(self, node i32) void {
+        if node < 0 return
+        self.Shell.Window.GetDisplay().GetClipboard().SetText(self.nodePath(node))
+    }
+
+    fn addAction(self, name String, $handler fn() void) void {
+        const window = self.Shell.Window.AsApplicationWindow() else { return }
+        const command = sit.NewSimpleAction(name, .None)
+        discard command.OnActivate(fn(parameter Option<gvariant.Variant>) void capture($handler) {
+            discard parameter
+            handler()
+        })
+        window.AddAction(command)
+    }
+
+    fn installActions(self) void {
+        const window = self.Clone()
+        self.addAction("scan-home", fn() void capture(window) { window.startScan(homeLocation()) })
+        self.addAction("scan-system", fn() void capture(window) { window.startScan(systemLocation()) })
+        self.addAction("scan-folder", fn() void capture(window) { window.chooseFolder() })
+        self.addAction("open-in-files", fn() void capture(window) { window.openCurrent() })
+        self.addAction("stop", fn() void capture(window) { window.stop() })
+        self.addAction("copy-path", fn() void capture(window) { window.copyPath(window.currentNode()) })
+        self.addAction("up", fn() void capture(window) { window.goUp() })
+        self.addAction("rescan", fn() void capture(window) { window.rescan() })
+        self.addAction("close", fn() void capture(window) { window.Shell.Window.Close() })
+    }
+
+    fn enableAction(self, name String, enabled bool) void {
+        const window = self.Shell.Window.AsApplicationWindow() else { return }
+        const command = window.LookupAction(name) else { return }
+        command.SetEnabled(enabled)
+    }
+
+    fn syncActions(self) void {
+        const page = self.stack.GetVisibleChildName()
+        const result = page == "result" && self.currentNode() >= 0
+        self.enableAction("stop", page == "scanning")
+        self.enableAction("open-in-files", result)
+        self.enableAction("copy-path", result)
+        self.enableAction("up", result && self.currentParent() >= 0)
+        self.enableAction("rescan", result && sinty.IsPresent(self.currentLocation()))
+    }
+
+    fn setResultBubbles(self, shown bool) void {
+        self.upBubble.SetVisible(shown)
+        self.pathBubble.SetVisible(shown)
+        self.rescanBubble.SetVisible(shown)
+    }
+
+    fn loadLocations(self) void {
+        var locations = col.NewVec<Location>()
+        locations.Push(homeLocation())
+        locations.Push(systemLocation())
+        var seen = texts.NewList()
+        seen.Append("/")
+        seen.Append(gio.HomeDirectory())
+        const mounts = services.VolumeMonitorDefault().Mounts()
+        var index = 0
+        while index < mounts.Len() {
+            const mount = col.At(mounts, index)
+            index += 1
+            if seen.Contains(mount.Path) continue
+            seen.Append(text.Copy(mount.Path))
+            const icon = if mount.CanEject { "drive-removable-media-symbolic" } else { "drive-harddisk-symbolic" }
+            locations.Push(newLocation(mount.Path, mount.Name, icon))
+        }
+        const box = self.sidebar.Content
+        while true {
+            const child = box.GetFirstChild() else { break }
+            box.Remove(child)
+        }
+        box.Append(sinty.NewSidebarSectionLabel(tr("Locations")))
+        var rows = col.NewVec<locationRow>()
+        index = 0
+        while index < locations.Len() {
+            const location = col.At(locations, index)
+            index += 1
+            const row = sinty.NewSidebarRow(location.icon, location.label)
+            const window = self.Clone()
+            const target = location.Clone()
+            discard row.Button.OnClicked(fn() void capture(window, $target) { window.startScan(target) })
+            rows.Push(locationRow { path = text.Copy(location.path) row = row })
+            box.Append(row.Button)
+            if location.total > 0 { box.Append(locationMeter(location)) }
+        }
+        var places Option<col.Vec<Location>> = .Some($locations)
+        var lines Option<col.Vec<locationRow>> = .Some($rows)
+        self.mutate(fn(&state usageState) void capture(&places, &lines) {
+            const found = replace places with .None
+            const shown = replace lines with .None
+            match found {
+                Some(list): { state.locations = $list }
+                None: {}
+            }
+            match shown {
+                Some(list): { state.rows = $list }
+                None: {}
+            }
+        })
+    }
+
+    fn syncRows(self) void {
+        var rows = col.NewVec<locationRow>()
+        var path = ""
+        self.mutate(fn(&state usageState) void capture(&rows, &path) {
+            rows = state.rows.Copy()
+            match state.location {
+                Some(found): { path = text.Copy(found.path) }
+                None: {}
+            }
+        })
+        var index = 0
+        while index < rows.Len() {
+            const line = col.At(rows, index)
+            line.row.SetActive(line.path == path)
+            index += 1
+        }
+    }
+
+    /// Scans a folder given by its path.
+    fn ScanPath(self, path String) void {
+        var known Option<Location> = .None
+        self.mutate(fn(&state usageState) void capture(path, &known) {
+            var index = 0
+            while index < state.locations.Len() {
+                const location = col.At(state.locations, index)
+                if text.Equal(location.path, path) {
+                    known = .Some(location.Clone())
+                    return
+                }
+                index += 1
+            }
+        })
+        match known {
+            Some(location): {
+                self.startScan(location)
+                return
+            }
+            None: {}
+        }
+        const label = if path == "/" { tr("System") } else { gio.PathBasename(path) }
+        self.startScan(newLocation(path, label, "folder-symbolic"))
+    }
+
+    /// Returns what the window needs to come back on another device.
+    fn SaveMigration(self) sinty.Variant {
+        var data = sinty.NewVariantBuilder("a{sv}")
+        data.AddEntry("page", sinty.VariantText(self.stack.GetVisibleChildName()))
+        match self.currentLocation() {
+            Some(location): data.AddEntry("location", sinty.VariantText(sinty.MigrationPortablePath(location.path)))
+            None: {}
+        }
+        const node = self.currentNode()
+        if node >= 0 { data.AddEntry("folder", sinty.VariantText(sinty.MigrationPortablePath(self.nodePath(node)))) }
+        data.End()
+    }
+
+    /// Shows again what SaveMigration saved, scanning the folder here.
+    fn RestoreMigration(self, data sinty.Variant) void {
+        const page = data.LookupText("page", "")
+        const place = data.LookupText("location", "")
+        if page == "" || place == "" || page == "start" return
+        if page == "result" {
+            const folder = data.LookupText("folder", "")
+            self.mutate(fn(&state usageState) void capture(folder) { state.restoring = .Some(text.Copy(folder)) })
+        }
+        self.ScanPath(sinty.MigrationLocalPath(place))
+    }
+
+    /// Posts a code once the restored folder shows, or returns false when nothing is being restored.
+    fn WaitRestored(self, code u64) bool {
+        var waiting = false
+        self.mutate(fn(&state usageState) void capture(code, &waiting) {
+            if !sinty.IsPresent(state.restoring) return
+            state.ready.Push(code)
+            waiting = true
+        })
+        waiting
+    }
+
+    fn finishRestore(self) void {
+        var folder Option<String> = .None
+        var codes = col.NewVec<u64>()
+        self.mutate(fn(&state usageState) void capture(&folder, &codes) {
+            folder = replace state.restoring with .None
+            codes = replace state.ready with col.NewVec<u64>()
+        })
+        match folder {
+            Some(path): self.showSaved(path)
+            None: {}
+        }
+        var index = 0
+        while index < codes.Len() {
+            const code = codes.Take(index) else { return }
+            self.host.Emitter().Emit(code)
+            index += 1
+        }
+    }
+
+    fn showSaved(self, folder String) void {
+        if folder == "" || self.currentNode() < 0 return
+        const target = sinty.MigrationLocalPath(folder)
+        var node = -1
+        self.withTree(fn(tree Tree, current i32) void capture(target, &node) {
+            discard current
+            node = findFolder(tree, target)
+        })
+        if node >= 0 { self.showNode(node) }
+    }
+
+    fn chooseFolder(self) void {
+        const dialog = sit.NewFileDialog()
+        dialog.SetTitle(tr("Choose a Folder to Scan"))
+        const window = self.Clone()
+        dialog.SelectFolderAsync(.Some(self.Shell.Window), .None, fn(chooser sit.FileDialog, $result sit.FileDialogResult) void capture(window) {
+            const path = chooser.SelectFolderFinish($result) else { return }
+            window.startScan(newLocation(path, gio.PathBasename(path), "folder-symbolic"))
+        })
+    }
+
+    fn startScan(self, location Location) void {
+        self.stop()
+        const place = location.Clone()
+        var pending Option<Location> = .Some(place)
+        self.mutate(fn(&state usageState) void capture(&pending) {
+            state.location = replace pending with .None
+            state.scan = 0
+        })
+        self.syncRows()
+        self.setResultBubbles(false)
+        self.scanningPage.SetTitle(gio.StrdupPrintf(tr("Scanning %s"), [gio.PrintfS(location.label)]))
+        self.scanningPage.SetDescription("")
+        self.scanBar.SetFraction(0.0)
+        self.scanDetail.SetLabel("")
+        self.stack.SetVisibleChildName("scanning")
+        const used u64 = if location.total > location.free { location.total - location.free } else { 0 }
+        const whole = location.path == "/"
+        const root = text.Copy(location.path)
+        const window = self.Clone()
+        const mark = sinty.NewStateId()
+        self.mutate(fn(&state usageState) void capture(mark) { state.mark = mark })
+        const scan = startScan(location.path, fn(bytes i64, files i64, path String) void capture(window, used, whole, mark) {
+            if !window.scanIs(mark) return
+            window.showProgress(bytes, files, path, if whole { used } else { 0 })
+        }, fn($tree Tree, cancelled bool) void capture(window, $root, mark) {
+            if !window.scanIs(mark) return
+            window.finishScan($tree, cancelled, root)
+        })
+        self.mutate(fn(&state usageState) void capture(scan) { state.scan = scan })
+    }
+
+    fn scanIs(self, mark u64) bool {
+        var same = false
+        self.mutate(fn(&state usageState) void capture(mark, &same) { same = state.scan != 0 && state.mark == mark })
+        same
+    }
+
+    fn showProgress(self, bytes i64, files i64, path String, used u64) void {
+        if used > 0 {
+            const share = numberOf(bytes) / reals.OfUnsigned(used)
+            self.scanBar.SetFraction(if share > 1.0 { 1.0 } else { share })
+        } else {
+            self.scanBar.Pulse()
+        }
+        self.scanningPage.SetDescription(gio.StrdupPrintf(
+            gio.Ngettext("%s in %s file", "%s in %s files", countOf(files)),
+            [gio.PrintfS(sizeText(bytes)), gio.PrintfS(groupDigits(countOf(files)))]
+        ))
+        self.scanDetail.SetLabel(path)
+    }
+
+    fn finishScan(self, $tree Tree, cancelled bool, root String) void {
+        if cancelled {
+            self.mutate(fn(&state usageState) void { state.scan = 0 })
+            self.stack.SetVisibleChildName("start")
+            self.finishRestore()
+            return
+        }
+        var named = tree
+        named.Rename(0, root)
+        var pending Option<Tree> = .Some($named)
+        self.mutate(fn(&state usageState) void capture(&pending) {
+            state.scan = 0
+            state.tree = replace pending with .None
+            state.current = 0
+        })
+        self.showNode(0)
+        self.finishRestore()
+    }
+
+    fn showHovered(self, node i32) void {
+        if node < 0 {
+            self.hoverLabel.SetLabel(hoverHint())
+            return
+        }
+        var label = ""
+        self.withTree(fn(tree Tree, current i32) void capture(node, &label) {
+            discard current
+            label = tree.Name(node) + " · " + sizeText(tree.Size(node))
+        })
+        self.hoverLabel.SetLabel(label)
+    }
+
+    fn showNode(self, node i32) void {
+        var path = ""
+        var size i64 = 0
+        var files i64 = 0
+        var parent = -1
+        var items = col.NewVec<listedNode>()
+        const chart = self.chart
+        self.mutate(fn(&state usageState) void capture(node) { state.current = node })
+        self.withTree(fn(tree Tree, current i32) void capture(chart, &path, &size, &files, &parent, &items) {
+            path = tree.Path(current)
+            size = tree.Size(current)
+            files = tree.Files(current)
+            parent = tree.Parent(current)
+            chart.SetRoot(tree, current)
+            var child = tree.First(current)
+            while child >= 0 && items.Len() < 200 {
+                items.Push(listedNode { node = child name = tree.Name(child) size = tree.Size(child) isDir = tree.IsDir(child) })
+                child = tree.Next(child)
+            }
+        })
+        self.setResultBubbles(true)
+        self.upBubble.SetSensitive(parent >= 0)
+        self.pathBubble.SetLabel(shortPath(path))
+        self.listTitle.SetLabel(gio.StrdupPrintf(
+            gio.Ngettext("%s in %s item", "%s in %s items", countOf(files)),
+            [gio.PrintfS(sizeText(size)), gio.PrintfS(groupDigits(countOf(files)))]
+        ))
+        self.list.RemoveAll()
+        var listed = col.NewVec<i32>()
+        var index = 0
+        while index < items.Len() {
+            const item = col.At(items, index)
+            self.list.Append(self.makeRow(item, size))
+            listed.Push(item.node)
+            index += 1
+        }
+        var pending Option<col.Vec<i32>> = .Some($listed)
+        self.mutate(fn(&state usageState) void capture(&pending) {
+            const taken = replace pending with .None
+            const found = taken else { return }
+            state.listed = $found
+        })
+        self.stack.SetVisibleChildName("result")
+        self.syncActions()
+    }
+
+    fn openRow(self, index i32) void {
+        var node = -1
+        self.mutate(fn(&state usageState) void capture(index, &node) {
+            if index >= 0 && index < state.listed.Len() { state.listed.Visit(index, fn(listed i32) void capture(&node) { node = listed }) }
+        })
+        if node < 0 return
+        var isDir = false
+        self.withTree(fn(tree Tree, current i32) void capture(node, &isDir) {
+            discard current
+            isDir = tree.IsDir(node)
+        })
+        if isDir { self.showNode(node) }
+    }
+
+    fn makeRow(self, item listedNode, parentSize i64) sit.ListBoxRow {
+        const row = sit.NewListBoxRow()
+        row.SetActivatable(item.isDir)
+        const box = sit.NewBox(.Horizontal, 12)
+        box.SetMarginTop(8)
+        box.SetMarginBottom(8)
+        box.SetMarginStart(12)
+        box.SetMarginEnd(8)
+        box.Append(sit.NewImageFromIconName(if item.isDir { "folder-symbolic" } else { "text-x-generic-symbolic" }))
+        const column = sit.NewBox(.Vertical, 4)
+        column.SetHexpand(true)
+        const top = sit.NewBox(.Horizontal, 8)
+        const name = sit.NewLabel(item.name)
+        name.SetXalign(0.0)
+        name.SetHexpand(true)
+        name.SetEllipsize(.Middle)
+        top.Append(name)
+        const size = sit.NewLabel(sizeText(item.size))
+        size.AddCssClass("dim-label")
+        size.AddCssClass("numeric")
+        top.Append(size)
+        column.Append(top)
+        const bar = sit.NewLevelBarForInterval(0.0, 1.0)
+        bar.SetValue(if parentSize > 0 { numberOf(item.size) / numberOf(parentSize) } else { 0.0 })
+        bar.AddCssClass("usage-share")
+        column.Append(bar)
+        box.Append(column)
+        const more = sit.NewButtonFromIconName("view-more-symbolic")
+        more.AddCssClass("flat")
+        more.SetValign(.Center)
+        more.SetTooltipText(tr("More"))
+        const window = self.Clone()
+        const node = item.node
+        const isDir = item.isDir
+        discard more.OnClicked(fn() void capture(window, more, node, isDir) { window.itemMenu(more, node, isDir) })
+        box.Append(more)
+        row.SetChild(box)
+        row
+    }
+
+    fn itemMenu(self, anchor sit.Widget, node i32, isDir bool) void {
+        const menu = sinty.NewContextMenu(anchor)
+        const window = self.Clone()
+        if isDir { menu.AddItem(tr("Open in Chart"), "view-grid-symbolic", fn() void capture(window, node) { window.showNode(node) }) }
+        menu.AddItem(tr("Show in Files"), "folder-open-symbolic", fn() void capture(window, node) { window.openInFiles(node) })
+        menu.AddItem(tr("Copy Path"), "edit-copy-symbolic", fn() void capture(window, node) { window.copyPath(node) })
+        menu.AddSeparator()
+        menu.AddStyledItem(tr("Move to Trash"), "user-trash-symbolic", "destructive-action", fn() void capture(window, node) {
+            window.trash(node)
+        })
+        const popover = menu.Popover
+        discard popover.OnClosed(fn() void capture(popover) {
+            discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(popover) {
+                popover.Unparent()
+                false
+            })
+        })
+        menu.Popup()
+    }
+
+    fn openInFiles(self, node i32) void {
+        var isDir = false
+        self.withTree(fn(tree Tree, current i32) void capture(node, &isDir) {
+            discard current
+            isDir = tree.IsDir(node)
+        })
+        const launcher = sit.NewFileLauncherFor(self.nodePath(node))
+        const ready = fn(outcome Result<bool, sit.LaunchError>) void {
+            match outcome {
+                Ok(opened): { discard opened }
+                Err(problem): { discard problem }
+            }
+        }
+        if isDir {
+            launcher.LaunchAsync(.Some(self.Shell.Window), .None, $ready)
+            return
+        }
+        launcher.OpenContainingFolderAsync(.Some(self.Shell.Window), .None, $ready)
+    }
+
+    fn trash(self, node i32) void {
+        var name = ""
+        var size i64 = 0
+        self.withTree(fn(tree Tree, current i32) void capture(node, &name, &size) {
+            discard current
+            name = tree.Name(node)
+            size = tree.Size(node)
+        })
+        const dialog = sinty.NewConfirmDialog(
+            self.Shell.Window,
+            tr("Move to Trash?"),
+            "user-trash-symbolic",
+            gio.StrdupPrintf(tr("Moves \"%s\" (%s) to the Trash."), [gio.PrintfS(name), gio.PrintfS(sizeText(size))]),
+            tr("Move to Trash"),
+            .Destructive
+        )
+        const window = self.Clone()
+        dialog.OnResponse(fn(response sinty.ConfirmResponse) void capture(window, node) {
+            match response {
+                Primary: window.moveToTrash(node)
+                _: {}
+            }
+        })
+        dialog.Present()
+    }
+
+    fn moveToTrash(self, node i32) void {
+        const path = self.nodePath(node)
+        const window = self.Clone()
+        discard sinty.RunWithResult<String>(fn() String capture($path) {
+            match gio.FileTrash(path) {
+                Ok: ""
+                Err(problem): problem.Message
+            }
+        }, fn(problem String) void capture(window, node) {
+            if problem == "" {
+                window.removeNode(node)
+                return
+            }
+            sinty.NewMessageDialog(window.Shell.Window, tr("Can't Move to Trash"), "dialog-error-symbolic", problem, tr("Close")).Present()
+        })
+    }
+
+    fn removeNode(self, node i32) void {
+        var current = -1
+        self.mutate(fn(&state usageState) void capture(node, &current) {
+            const taken = replace state.tree with .None
+            const found = taken else { return }
+            var tree = found
+            tree.Remove(node)
+            state.tree = .Some($tree)
+            current = state.current
+        })
+        if current < 0 return
+        self.showNode(current)
+        self.loadLocations()
+        self.syncRows()
+    }
+}
+
+struct listedNode implements col.Cloner<listedNode> {
+    node i32
+    name String
+    size i64
+    isDir bool
+
+    fn Clone(self) listedNode { listedNode { node = self.node name = text.Copy(self.name) size = self.size isDir = self.isDir } }
+}
+
+fn shortPath(path String) String {
+    const home = gio.HomeDirectory()
+    if path == home return "~"
+    if text.StartsWith(path, home + "/") return "~" + texts.Slice(path, text.ByteLen(home), text.ByteLen(path))
+    text.Copy(path)
+}
+
+/// Finds the deepest folder of a tree on the way to a path, or -1 when the path is not inside it.
+fn findFolder(tree Tree, path String) i32 {
+    const root = tree.Path(0)
+    const prefix = if root == "/" { "/" } else { root + "/" }
+    if !text.StartsWith(path, prefix) || path == prefix return -1
+    const parts = texts.Split(texts.Slice(path, text.ByteLen(prefix), text.ByteLen(path)), 47)
+    var node = 0
+    var index = 0
+    while index < parts.Len() {
+        var child = tree.First(node)
+        while child >= 0 && tree.Name(child) != parts.At(index) { child = tree.Next(child) }
+        if child < 0 return node
+        node = child
+        index += 1
+    }
+    node
+}
+
+fn locationMeter(location Location) sit.Box {
+    const meter = sit.NewBox(.Vertical, 3)
+    meter.SetMarginStart(40)
+    meter.SetMarginEnd(12)
+    meter.SetMarginBottom(6)
+    const bar = sit.NewLevelBarForInterval(0.0, 1.0)
+    bar.SetValue(reals.OfUnsigned(location.total - location.free) / reals.OfUnsigned(location.total))
+    bar.AddCssClass("usage-meter")
+    meter.Append(bar)
+    const label = sit.NewLabel(gio.StrdupPrintf(tr("%s free of %s"), [
+        gio.PrintfS(gio.FormatSize(location.free)), gio.PrintfS(gio.FormatSize(location.total))
+    ]))
+    label.SetXalign(0.0)
+    label.AddCssClass("dim-label")
+    label.AddCssClass("caption")
+    meter.Append(label)
+    meter
+}
+
+fn hoverHint() String { tr("Point at a ring for details, click a folder to open it") }
+
+/// Returns the usage window that a window is, if it is one.
+fn usageWindowOf(window sit.Window) Option<UsageWindow> {
+    const key = windowKey(window)
+    var found Option<UsageWindow> = .None
+    usageShown.Edit(fn(&windows col.Map<UsageWindow>) void capture(key, &found) {
+        discard windows.Visit(key, fn(shown UsageWindow) void capture(&found) { found = .Some(shown) })
+    })
+    found
+}
+
+fn windowKey(window sit.Window) String {
+    const id = window.Id()
+    format.U64(u64.From(id.Slot)) + ":" + format.U64(u64.From(id.Generation))
+}
+
+fn newUsageWindow(host sinty.AppHost) UsageWindow {
+    const id = sinty.NewStateId()
+    const key = format.U64(id)
+    usageWindows.Edit(fn(&states col.Map<usageState>) void capture(key) {
+        states.Set(key, usageState {
+            locations = col.NewVec<Location>() rows = col.NewVec<locationRow>() scan = 0 mark = 0 tree = .None current = -1
+            location = .None listed = col.NewVec<i32>() restoring = .None ready = col.NewVec<u64>()
+        })
+    })
+    const shell = sinty.NewHostWindow(host.Application, tr("Disk Usage"), 1100, 740)
+    const sidebar = sinty.NewAppSidebar(240)
+    shell.SetSidebar(sidebar.Root)
+    shell.SetSidebarVisible(true)
+
+    const stack = sit.NewStack()
+    stack.SetTransitionType(.Crossfade)
+    const start = sinty.NewWelcomePage("dev.sinty.usage", tr("Disk Usage"), tr("Disk usage by drive and folder."))
+    stack.AddNamed(start.Root, "start")
+
+    const scanningPage = sinty.NewStatusPage("system-search", tr("Scanning"), "")
+    const scanBox = sit.NewBox(.Vertical, 10)
+    scanBox.SetHalign(.Center)
+    scanBox.SetSizeRequest(360, -1)
+    const scanBar = sit.NewProgressBar()
+    scanBox.Append(scanBar)
+    const scanDetail = sit.NewLabel("")
+    scanDetail.AddCssClass("dim-label")
+    scanDetail.SetEllipsize(.Middle)
+    scanDetail.SetMaxWidthChars(44)
+    scanBox.Append(scanDetail)
+    const stop = sit.NewButtonWithLabel(tr("Stop"))
+    stop.AddCssClass("pill")
+    stop.SetHalign(.Center)
+    scanBox.Append(stop)
+    scanningPage.SetChild(.Some(scanBox.AsWidget()))
+    stack.AddNamed(scanningPage.Root, "scanning")
+
+    const result = sit.NewBox(.Horizontal, 18)
+    result.SetMarginStart(20)
+    result.SetMarginEnd(20)
+    result.SetMarginBottom(20)
+    const chartBox = sit.NewBox(.Vertical, 8)
+    chartBox.SetHexpand(true)
+    const chart = NewRingChart()
+    chartBox.Append(chart.Area)
+    const hoverLabel = sit.NewLabel(hoverHint())
+    hoverLabel.AddCssClass("dim-label")
+    hoverLabel.SetWrap(true)
+    hoverLabel.SetJustify(.Center)
+    hoverLabel.SetLines(2)
+    hoverLabel.SetEllipsize(.End)
+    chartBox.Append(hoverLabel)
+    result.Append(chartBox)
+    const side = sit.NewBox(.Vertical, 10)
+    side.SetSizeRequest(380, -1)
+    const listTitle = sit.NewLabel("")
+    listTitle.SetXalign(0.0)
+    listTitle.AddCssClass("heading")
+    side.Append(listTitle)
+    const list = sit.NewListBox()
+    list.AddCssClass("usage-list")
+    list.SetSelectionMode(.None)
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetVexpand(true)
+    scroll.SetChild(list)
+    side.Append(scroll)
+    result.Append(side)
+    stack.AddNamed(result, "result")
+
+    const upBubble = shell.AddBubbleIcon("go-up-symbolic", tr("Up One Folder"), fn() void capture(shell) {
+        const found = usageWindowOf(shell.Window) else { return }
+        found.goUp()
+    })
+    const pathBubble = sit.NewButtonWithLabel("")
+    pathBubble.AddCssClass("flat")
+    pathBubble.SetTooltipText(tr("Open in Files"))
+    shell.AddBubbleWidget(pathBubble)
+    const rescanBubble = shell.AddBubbleIcon("view-refresh-symbolic", tr("Scan Again"), fn() void capture(shell) {
+        const found = usageWindowOf(shell.Window) else { return }
+        found.rescan()
+    })
+    discard shell.AddBubbleIcon("folder-open-symbolic", tr("Scan a Folder"), fn() void capture(shell) {
+        const found = usageWindowOf(shell.Window) else { return }
+        found.chooseFolder()
+    })
+
+    const window = UsageWindow {
+        Shell = shell id = id host = host sidebar = sidebar stack = stack scanningPage = scanningPage scanBar = scanBar
+        scanDetail = scanDetail chart = chart list = list listTitle = listTitle hoverLabel = hoverLabel
+        pathBubble = pathBubble upBubble = upBubble rescanBubble = rescanBubble
+    }
+    const shownKey = windowKey(shell.Window)
+    usageShown.Edit(fn(&windows col.Map<UsageWindow>) void capture(shownKey, window) { windows.Set(shownKey, window) })
+    start.AddAction("user-home", tr("Scan Home"), tr("Your personal files and folders"), fn() void capture(window) {
+        window.startScan(homeLocation())
+    })
+    start.AddAction("drive-harddisk-system", tr("Scan the System"), tr("Everything on the system drive"), fn() void capture(window) {
+        window.startScan(systemLocation())
+    })
+    start.AddAction("folder-open", tr("Scan a Folder"), tr("Pick any folder or drive"), fn() void capture(window) {
+        window.chooseFolder()
+    })
+    discard stop.OnClicked(fn() void capture(window) { window.stop() })
+    discard pathBubble.OnClicked(fn() void capture(window) { window.openCurrent() })
+    chart.OnNodeActivated(fn(node i32) void capture(window) { window.showNode(node) })
+    chart.OnNodeHovered(fn(node i32) void capture(window) { window.showHovered(node) })
+    discard list.OnRowActivated(fn(row sit.ListBoxRow) void capture(window) { window.openRow(row.GetIndex()) })
+    window.loadLocations()
+    sinty.ApplyViewEdge(result)
+    shell.SetContent(stack)
+    window.setResultBubbles(false)
+    window.installActions()
+    discard stack.OnVisibleChildName(fn() void capture(window) { window.syncActions() })
+    window.syncActions()
+    discard shell.Window.OnDestroy(fn() void capture(window, shownKey, key) {
+        window.stop()
+        usageShown.Edit(fn(&windows col.Map<UsageWindow>) void capture(shownKey) { discard windows.Remove(shownKey) })
+        usageWindows.Edit(fn(&states col.Map<usageState>) void capture(key) { discard states.Remove(key) })
+    })
+    window
+}

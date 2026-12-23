@@ -1,0 +1,278 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.numeric as math
+import sit
+import sit.gio as gio
+import std.format
+import texts
+
+fn ringDepth() i32 { 5 }
+
+fn ringMinAngle() f64 { 0.012 }
+
+fn ringColor(hue i32) String {
+    texts.Split("#3b82f6 #10b981 #f59e0b #ef4444 #8b5cf6 #06b6d4 #ec4899 #84cc16", 32).At(hue)
+}
+
+struct ringSegment implements col.Cloner<ringSegment> {
+    node i32
+    isDir bool
+    depth i32
+    start f64
+    end f64
+    hue i32
+
+    fn Clone(self) ringSegment {
+        ringSegment { node = self.node isDir = self.isDir depth = self.depth start = self.start end = self.end hue = self.hue }
+    }
+}
+
+struct ringState {
+    shown bool
+    size i64
+    parent i32
+    segments col.Vec<ringSegment>
+    hovered i32
+    cx f64
+    cy f64
+    inner f64
+    ring f64
+    activated Option<sinty.Callback<i32>>
+    pointed Option<sinty.Callback<i32>>
+}
+
+@threadlocal
+var rings col.Map<ringState> = col.NewMap<ringState>()
+
+fn ringSegments(tree Tree, node i32, depth i32, start f64, end f64, hue i32, &segments col.Vec<ringSegment>) void {
+    const whole = tree.Size(node)
+    if depth >= ringDepth() || whole <= 0 return
+    const span = end - start
+    var at = start
+    var index = 0
+    var child = tree.First(node)
+    while child >= 0 {
+        const angle = span * numberOf(tree.Size(child)) / numberOf(whole)
+        if angle < ringMinAngle() break
+        const shade = if hue < 0 { index % 8 } else { hue }
+        const isDir = tree.IsDir(child)
+        segments.Push(ringSegment { node = child isDir = isDir depth = depth start = at end = at + angle hue = shade })
+        if isDir { ringSegments(tree, child, depth + 1, at, at + angle, shade, &segments) }
+        at += angle
+        index += 1
+        child = tree.Next(child)
+    }
+}
+
+/// Draws the folders and files below a node as rings, the root in the middle.
+struct RingChart {
+    Area sit.DrawingArea
+    id u64
+
+    fn mutate(self, change fn(&ringState) void) void {
+        const key = format.U64(self.id)
+        rings.Edit(fn(&states col.Map<ringState>) void capture(key, change) { discard states.Edit(key, change) })
+    }
+
+    /// Shows a node of a tree.
+    fn SetRoot(self, tree Tree, node i32) void {
+        var segments = col.NewVec<ringSegment>()
+        const size = tree.Size(node)
+        if size > 0 { ringSegments(tree, node, 0, 0.0, 2.0 * math.Pi(), -1, &segments) }
+        const parent = tree.Parent(node)
+        var pending Option<col.Vec<ringSegment>> = .Some($segments)
+        self.mutate(fn(&state ringState) void capture(size, parent, &pending) {
+            state.shown = true
+            state.size = size
+            state.parent = parent
+            state.hovered = -1
+            const taken = replace pending with .None
+            const found = taken else { return }
+            state.segments = $found
+        })
+        self.Area.QueueDraw()
+    }
+
+    /// Calls a handler with the folder a click asks for.
+    fn OnNodeActivated(self, $handler fn(i32) void) void {
+        var pending Option<sinty.Callback<i32>> = .Some(sinty.NewCallback<i32>($handler))
+        self.mutate(fn(&state ringState) void capture(&pending) { state.activated = replace pending with .None })
+    }
+
+    /// Calls a handler with the node under the pointer, or -1.
+    fn OnNodeHovered(self, $handler fn(i32) void) void {
+        var pending Option<sinty.Callback<i32>> = .Some(sinty.NewCallback<i32>($handler))
+        self.mutate(fn(&state ringState) void capture(&pending) { state.pointed = replace pending with .None })
+    }
+
+    fn hit(self, x f64, y f64) i32 {
+        var found = -1
+        self.mutate(fn(&state ringState) void capture(x, y, &found) { found = ringHit(state, x, y) })
+        found
+    }
+
+    fn updateHover(self, index i32) void {
+        var changed = false
+        var node = -1
+        var handler Option<sinty.Callback<i32>> = .None
+        self.mutate(fn(&state ringState) void capture(index, &changed, &node, &handler) {
+            if state.hovered == index return
+            state.hovered = index
+            changed = true
+            if index >= 0 { node = col.At(state.segments, index).node }
+            handler = cloneHandler(state.pointed)
+        })
+        if !changed return
+        self.Area.QueueDraw()
+        callHandler(handler, node)
+    }
+
+    fn released(self, x f64, y f64) void {
+        const index = self.hit(x, y)
+        var target = -1
+        var handler Option<sinty.Callback<i32>> = .None
+        self.mutate(fn(&state ringState) void capture(index, x, y, &target, &handler) {
+            handler = cloneHandler(state.activated)
+            if index >= 0 {
+                const segment = col.At(state.segments, index)
+                if segment.isDir { target = segment.node }
+                return
+            }
+            if state.shown && state.parent >= 0 && math.Hypot(x - state.cx, y - state.cy) < state.inner { target = state.parent }
+        })
+        if target >= 0 { callHandler(handler, target) }
+    }
+
+    fn draw(self, canvas sit.Canvas, width i32, height i32) void {
+        const cx = f64.From(width) / 2.0
+        const cy = f64.From(height) / 2.0
+        const radius = f64.From(if width < height { width } else { height }) / 2.0 - 8.0
+        const inner = radius * 0.28
+        const ring = (radius - inner) / f64.From(ringDepth())
+        var shown = false
+        var size i64 = 0
+        var above = false
+        self.mutate(fn(&state ringState) void capture(cx, cy, inner, ring, canvas, &shown, &size, &above) {
+            state.cx = cx
+            state.cy = cy
+            state.inner = inner
+            state.ring = ring
+            shown = state.shown
+            size = state.size
+            above = state.parent >= 0
+            if !shown return
+            var index = 0
+            while index < state.segments.Len() {
+                drawSegment(canvas, col.At(state.segments, index), index == state.hovered, cx, cy, inner, ring)
+                index += 1
+            }
+        })
+        if !shown return
+        const fg = self.Area.GetColor()
+        canvas.Arc(cx, cy, inner - 4.0, 0.0, 2.0 * math.Pi())
+        canvas.SetSourceRgba(fg.Red, fg.Green, fg.Blue, 0.06)
+        canvas.Fill()
+        var layout = self.Area.CreatePangoLayout("")
+        const spelled = gio.MarkupEscapeText(sizeText(size))
+        const label = if above { spelled + "\n<small>" + tr("Click to go up") + "</small>" } else { spelled }
+        layout.SetMarkup("<b>" + label + "</b>")
+        layout.SetAlignment(.Center)
+        const extent = layout.PixelSize()
+        canvas.MoveTo(cx - f64.From(extent.Width) / 2.0, cy - f64.From(extent.Height) / 2.0)
+        canvas.SetSourceRgba(fg.Red, fg.Green, fg.Blue, 0.9)
+        sit.ShowLayout(canvas, &layout)
+    }
+}
+
+fn cloneHandler(handler Option<sinty.Callback<i32>>) Option<sinty.Callback<i32>> {
+    match handler {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn callHandler(handler Option<sinty.Callback<i32>>, node i32) void {
+    match handler {
+        Some(found): { found.Call(node) }
+        None: {}
+    }
+}
+
+fn ringHit(state ringState, x f64, y f64) i32 {
+    const dx = x - state.cx
+    const dy = y - state.cy
+    const distance = math.Hypot(dx, dy)
+    if distance < state.inner || state.ring <= 0.0 return -1
+    const depth = sinty.TruncateToInt((distance - state.inner) / state.ring)
+    var angle = math.Atan2(dy, dx) + math.Pi() / 2.0
+    if angle < 0.0 { angle += 2.0 * math.Pi() }
+    var index = 0
+    while index < state.segments.Len() {
+        const segment = col.At(state.segments, index)
+        if segment.depth == depth && angle >= segment.start && angle < segment.end return index
+        index += 1
+    }
+    -1
+}
+
+fn ringPath(canvas sit.Canvas, cx f64, cy f64, r1 f64, r2 f64, from f64, to f64) void {
+    canvas.NewPath()
+    canvas.Arc(cx, cy, r2, from, to)
+    canvas.ArcNegative(cx, cy, r1, to, from)
+    canvas.ClosePath()
+}
+
+fn drawSegment(canvas sit.Canvas, segment ringSegment, hot bool, cx f64, cy f64, inner f64, ring f64) void {
+    const color = sit.ParseRgba(ringColor(segment.hue)) else { return }
+    const depth = f64.From(segment.depth)
+    const fade = 1.0 - depth * 0.14
+    const r1 = inner + depth * ring + 1.0
+    const r2 = r1 + ring - 2.0
+    const a1 = segment.start - math.Pi() / 2.0
+    const a2 = segment.end - math.Pi() / 2.0
+    const quarter = (a2 - a1) / 4.0
+    const gap = if quarter < 0.004 { quarter } else { 0.004 }
+    ringPath(canvas, cx, cy, r1, r2, a1 + gap, a2 - gap)
+    const alpha = if segment.isDir { fade } else { fade * 0.55 }
+    canvas.SetSourceRgba(color.Red, color.Green, color.Blue, if hot { 1.0 } else { alpha })
+    canvas.Fill()
+    if !hot return
+    ringPath(canvas, cx, cy, r1, r2, a1 + gap, a2 - gap)
+    canvas.SetSourceRgba(1.0, 1.0, 1.0, 0.9)
+    canvas.SetLineWidth(2.0)
+    canvas.Stroke()
+}
+
+fn NewRingChart() RingChart {
+    const id = sinty.NewStateId()
+    const key = format.U64(id)
+    rings.Edit(fn(&states col.Map<ringState>) void capture(key) {
+        states.Set(key, ringState {
+            shown = false size = 0 parent = -1 segments = col.NewVec<ringSegment>() hovered = -1
+            cx = 0.0 cy = 0.0 inner = 0.0 ring = 0.0 activated = .None pointed = .None
+        })
+    })
+    const area = sinty.NewWidgetDrawingArea(fn(widget sit.DrawingArea, canvas sit.Canvas, width i32, height i32) void capture(id) {
+        RingChart { Area = widget id = id }.draw(canvas, width, height)
+    })
+    const chart = RingChart { Area = area id = id }
+    area.SetSizeRequest(320, 320)
+    area.SetHexpand(true)
+    area.SetVexpand(true)
+    const motion = sit.NewEventControllerMotion()
+    discard motion.OnMotion(fn(x f64, y f64) void capture(chart) { chart.updateHover(chart.hit(x, y)) })
+    discard motion.OnLeave(fn() void capture(chart) { chart.updateHover(-1) })
+    area.AddController(motion)
+    const click = sit.NewGestureClick()
+    discard click.OnReleased(fn(count i32, x f64, y f64) void capture(chart) {
+        discard count
+        chart.released(x, y)
+    })
+    area.AddController(click)
+    discard area.OnDestroy(fn() void capture($key) {
+        rings.Edit(fn(&states col.Map<ringState>) void capture(key) { discard states.Remove(key) })
+    })
+    chart
+}

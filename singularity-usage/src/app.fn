@@ -1,0 +1,219 @@
+package main
+
+import gvariant
+import sinty
+import sinty.i18n
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+struct usageApp implements sinty.AppState<usageApp> {
+    host sinty.AppHost
+
+    fn Startup(&self, host sinty.AppHost) void {
+        discard self.host
+        installIntents(host)
+        addStyle()
+        const application = host.Application
+        application.SetMenubar(usageMenu())
+        const settings = sit.NewSimpleAction("settings", .None)
+        discard settings.OnActivate(fn(parameter Option<gvariant.Variant>) void {
+            discard parameter
+            discard sinty.OpenAppSettings("dev.sinty.usage")
+        })
+        application.Native.AddAction(settings)
+        const scan = sit.NewSimpleAction("scan", .Some("s"))
+        discard scan.OnActivate(fn(parameter Option<gvariant.Variant>) void capture(host) {
+            match parameter {
+                Some(path): ensureWindow(host).ScanPath(path.Text())
+                None: {}
+            }
+        })
+        application.Native.AddAction(scan)
+        application.SetAccels("app.quit", ["<Control>q"])
+        application.SetAccels("app.settings", ["<Control>comma"])
+        application.SetAccels("win.scan-folder", ["<Control>o"])
+        application.SetAccels("win.copy-path", ["<Control><Shift>c"])
+        application.SetAccels("win.up", ["<Alt>Up"])
+        application.SetAccels("win.rescan", ["<Control>r", "F5"])
+        application.SetAccels("win.close", ["<Control>w"])
+    }
+
+    fn CommandLine(&self, arguments texts.List, directory String) Option<sinty.StartupRequest> {
+        var path = ""
+        if arguments.Contains("--home") { path = gio.HomeDirectory() }
+        if arguments.Contains("--system") { path = "/" }
+        if path != "" { ensureWindow(self.host).ScanPath(path) }
+        sinty.CommandLineRequest(arguments, directory)
+    }
+
+    fn BuildPlan(&self, $request sinty.StartupRequest) sinty.StartupPlan<usageApp> {
+        discard self.host
+        var plan = sinty.NewStartupPlan<usageApp>(.Structured)
+        plan.Version = "usage-1"
+        match request.Kind {
+            Service: {
+                plan.Add(reached(sinty.MainTask<usageApp>("ready", .Prepare,
+                    fn(&app usageApp, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                        discard app.host
+                        discard context.Cancelled()
+                        .Ok
+                    })))
+            }
+            Open: {
+                const files = request.Files()
+                plan.Add(reached(sinty.MainTask<usageApp>("open-file", .Content,
+                    fn(&app usageApp, context sinty.StartupContext) Result<void, sinty.StartupError> capture($files) {
+                        openFiles(app.host, files)
+                        context.SetWindow(app.host.Application.Native.GetActiveWindow())
+                        .Ok
+                    })))
+            }
+            Activate: {
+                plan.Add(reached(sinty.MainTask<usageApp>("window", .Shell,
+                    fn(&app usageApp, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                        discard ensureWindow(app.host)
+                        context.SetWindow(app.host.Application.Native.GetActiveWindow())
+                        .Ok
+                    })))
+            }
+        }
+        plan
+    }
+
+    fn HandleRequest(&self, $request sinty.StartupRequest) void {
+        match request.Kind {
+            Open: openFiles(self.host, request.Files())
+            _: { discard ensureWindow(self.host) }
+        }
+    }
+
+    fn SaveModel(&self) sinty.Variant {
+        discard self.host
+        var model = sinty.NewVariantBuilder("a{sv}")
+        model.End()
+    }
+
+    fn RestoreModel(&self, model sinty.Variant) Result<void, sinty.MigrationError> {
+        discard self.host
+        discard model.Len()
+        .Ok
+    }
+
+    fn WindowKind(&self, window sit.Window) String {
+        discard self.host
+        if sinty.IsPresent(usageWindowOf(window)) { "usage" } else { "" }
+    }
+
+    fn SaveWindow(&self, window sit.Window) sinty.Variant {
+        match usageWindowOf(window) {
+            Some(found): found.SaveMigration()
+            None: self.SaveModel()
+        }
+    }
+
+    fn RebuildWindow(&self, kind String, data sinty.Variant) Option<sit.Window> {
+        if kind != "usage" return .None
+        const window = newUsageWindow(self.host)
+        window.RestoreMigration(data)
+        .Some(window.Shell.Window)
+    }
+
+    fn WaitForWindow(&self, window sit.Window, code u64) bool {
+        discard self.host
+        const found = usageWindowOf(window) else { return false }
+        found.WaitRestored(code)
+    }
+}
+
+fn reached($step sinty.StartupStep<usageApp>) sinty.StartupStep<usageApp> {
+    var declared = step
+    declared.Reaches(.ShellReady)
+    declared.Reaches(.ContentReady)
+    declared.Reaches(.Interactive)
+    declared
+}
+
+fn ensureWindow(host sinty.AppHost) UsageWindow {
+    match host.Application.Native.GetActiveWindow() {
+        Some(active): {
+            match usageWindowOf(active) {
+                Some(window): {
+                    window.Shell.Present()
+                    return window
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const window = newUsageWindow(host)
+    window.Shell.Present()
+    window
+}
+
+fn openFiles(host sinty.AppHost, files texts.List) void {
+    const window = ensureWindow(host)
+    var index = 0
+    while index < files.Len() {
+        const path = gio.FileUriPath(files.At(index)) else { "" }
+        index += 1
+        if path != "" && gio.FileTest(path, gio.FileTestIsDir()) {
+            window.ScanPath(path)
+            return
+        }
+    }
+}
+
+fn entries(pairs [String]) sit.Menu {
+    var list = texts.NewList()
+    var index usize = 0
+    while index < len(pairs) {
+        list.Append(text.Copy(pairs[index]))
+        index += 1
+    }
+    sinty.MenuSection(list)
+}
+
+fn usageMenu() sit.Menu {
+    const menu = sit.NewMenu()
+    const file = sit.NewMenu()
+    file.AppendSection(.None, entries([
+        tr("Scan Home"), "win.scan-home", tr("Scan the System"), "win.scan-system", tr("Scan a Folder…"), "win.scan-folder"
+    ]))
+    file.AppendSection(.None, entries([tr("Show in Files"), "win.open-in-files", tr("Stop Scanning"), "win.stop"]))
+    file.AppendSection(.None, entries([tr("Close Window"), "win.close", tr("Quit"), "app.quit"]))
+    menu.AppendSubmenu(.Some(tr("File")), file)
+    const editing = sit.NewMenu()
+    editing.AppendSection(.None, entries([tr("Copy Path"), "win.copy-path"]))
+    editing.AppendSection(.None, entries([tr("Settings"), "app.settings"]))
+    menu.AppendSubmenu(.Some(tr("Edit")), editing)
+    menu.AppendSubmenu(.Some(tr("View")), entries([tr("Up One Folder"), "win.up", tr("Scan Again"), "win.rescan"]))
+    menu
+}
+
+fn addStyle() void {
+    const display = sit.DisplayGetDefault() else { return }
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(usageCss())
+    sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityUser() + 1)
+}
+
+fn usageCss() String {
+    ".usage-list { background: transparent; }\n" +
+        ".usage-list > row { border-radius: 12px; margin-bottom: 2px; }\n" +
+        ".usage-list > row:hover { background-color: alpha(@window_fg_color, 0.05); }\n" +
+        "levelbar.usage-share trough, levelbar.usage-meter trough { min-height: 5px; border-radius: 99px; " +
+        "background-color: alpha(@window_fg_color, 0.1); border: none; padding: 0; }\n" +
+        "levelbar.usage-share block.filled, levelbar.usage-meter block.filled { min-height: 5px; border-radius: 99px; " +
+        "background-color: @accent_color; }\n" +
+        "levelbar.usage-meter block.empty, levelbar.usage-share block.empty { background-color: transparent; }\n"
+}
+
+fn main(args [String]) i32 {
+    i18n.SetLocale("singularity-usage", i18n.ProgramLocaleDirectory())
+    sinty.RunApp<usageApp>("dev.sinty.usage", "singularity-usage", tr("Disk Usage"), true, args, fn(host sinty.AppHost) usageApp {
+        usageApp { host = host }
+    })
+}
