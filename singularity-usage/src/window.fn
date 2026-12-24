@@ -243,6 +243,7 @@ struct UsageWindow implements col.Cloner<UsageWindow> {
         while true {
             const child = box.GetFirstChild() else { break }
             box.Remove(child)
+            sit.ReleaseWidget(child)
         }
         box.Append(sinty.NewSidebarSectionLabel(tr("Locations")))
         var rows = col.NewVec<locationRow>()
@@ -499,6 +500,7 @@ struct UsageWindow implements col.Cloner<UsageWindow> {
             gio.Ngettext("%s in %s item", "%s in %s items", countOf(files)),
             [gio.PrintfS(sizeText(size)), gio.PrintfS(groupDigits(countOf(files)))]
         ))
+        sit.ReleaseChildren(self.list)
         self.list.RemoveAll()
         var listed = col.NewVec<i32>()
         var index = 0
@@ -585,7 +587,7 @@ struct UsageWindow implements col.Cloner<UsageWindow> {
         const popover = menu.Popover
         discard popover.OnClosed(fn() void capture(popover) {
             discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(popover) {
-                popover.Unparent()
+                if popover.IsAlive() { popover.Unparent() }
                 false
             })
         })

@@ -153,6 +153,7 @@ fn refresh(content sit.Box, columns i32) void {
     while true {
         const child = content.GetFirstChild() else { break }
         content.Remove(child)
+        sit.ReleaseWidget(child)
     }
     const volumes = allVolumes()
     const most = if columns >= 2 { 3 * columns / 2 } else { 1 }
