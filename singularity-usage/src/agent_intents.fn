@@ -188,6 +188,7 @@ fn answerLargest(host sinty.AppHost, call sinty.AgentCall) void {
 }
 
 struct trashOutcome {
+    code i32
     problem String
     size i64
 }
@@ -207,10 +208,10 @@ fn trashOnWorker(path String) trashOutcome {
     }
     match gio.FileTrash(path) {
         Ok: {}
-        Err(problem): { return trashOutcome { problem = text.Copy(problem.Message) size = size } }
+        Err(problem): { return trashOutcome { code = problem.Code problem = text.Copy(problem.Message) size = size } }
     }
-    if entryExists(path) return trashOutcome { problem = path + " is still there" size = size }
-    trashOutcome { problem = "" size = size }
+    if entryExists(path) return trashOutcome { code = 0 problem = path + " is still there" size = size }
+    trashOutcome { code = 0 problem = "" size = size }
 }
 
 fn entryExists(path String) bool {
@@ -252,7 +253,7 @@ fn answerTrash(host sinty.AppHost, call sinty.AgentCall) void {
     discard sinty.RunWithResult<trashOutcome>(fn() trashOutcome capture($target) { trashOnWorker(target) },
         fn(outcome trashOutcome) void capture(host, $kept, $path) {
             if outcome.problem != "" {
-                sinty.FailIntent(kept, .Failed, outcome.problem)
+                sinty.FailIntentWithCode(kept, outcome.code, outcome.problem)
                 host.Release()
                 return
             }
