@@ -1,0 +1,142 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-usage\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, c-format
+msgid "%s free"
+msgstr "%s libres"
+
+#, c-format
+msgid "%s free of %s"
+msgstr "%s libres de %s"
+
+#, c-format
+msgid "%s: %s free of %s"
+msgstr "%s: %s libres de %s"
+
+msgid "Can't Move to Trash"
+msgstr "No se puede mover a la papelera"
+
+msgid "Choose a Folder to Scan"
+msgstr "Elegir una carpeta para analizar"
+
+msgid "Click to go up"
+msgstr "Haz clic para subir"
+
+msgid "Close"
+msgstr "Cerrar"
+
+msgid "Close Window"
+msgstr "Cerrar ventana"
+
+msgid "Copy Path"
+msgstr "Copiar ruta"
+
+msgid "Disk Usage"
+msgstr "Uso del disco"
+
+msgid "Disk usage by drive and folder."
+msgstr "Uso del disco por unidad y carpeta."
+
+msgid "Edit"
+msgstr "Editar"
+
+msgid "Everything on the system drive"
+msgstr "Todo lo que hay en el disco del sistema"
+
+msgid "File"
+msgstr "Archivo"
+
+msgid "Free Space"
+msgstr "Espacio libre"
+
+msgid "Home"
+msgstr "Inicio"
+
+msgid "Locations"
+msgstr "Ubicaciones"
+
+msgid "More"
+msgstr "Más"
+
+msgid "Move to Trash"
+msgstr "Mover a la papelera"
+
+msgid "Move to Trash?"
+msgstr "¿Mover a la papelera?"
+
+#, c-format
+msgid "Moves \"%s\" (%s) to the Trash."
+msgstr "Mueve \"%s\" (%s) a la papelera."
+
+msgid "Open in Chart"
+msgstr "Abrir en el gráfico"
+
+msgid "Open in Files"
+msgstr "Abrir en Archivos"
+
+msgid "Pick any folder or drive"
+msgstr "Elige cualquier carpeta o disco"
+
+msgid "Point at a ring for details, click a folder to open it"
+msgstr "Apunta a un anillo para ver los detalles, haz clic en una carpeta para abrirla"
+
+msgid "Quit"
+msgstr "Salir"
+
+msgid "Scan Again"
+msgstr "Analizar otra vez"
+
+msgid "Scan Home"
+msgstr "Analizar la carpeta de inicio"
+
+msgid "Scan a Folder"
+msgstr "Analizar una carpeta"
+
+msgid "Scan a Folder…"
+msgstr "Analizar una carpeta…"
+
+msgid "Scan the System"
+msgstr "Analizar el sistema"
+
+msgid "Scan the system drive"
+msgstr "Analizar el disco del sistema"
+
+msgid "Scan your home folder"
+msgstr "Analizar tu carpeta de inicio"
+
+msgid "Scanning"
+msgstr "Analizando"
+
+#, c-format
+msgid "Scanning %s"
+msgstr "Analizando %s"
+
+msgid "Settings"
+msgstr "Ajustes"
+
+msgid "Show in Files"
+msgstr "Mostrar en Archivos"
+
+msgid "Stop"
+msgstr "Detener"
+
+msgid "Stop Scanning"
+msgstr "Detener el escaneo"
+
+msgid "System"
+msgstr "Sistema"
+
+msgid "Up One Folder"
+msgstr "Subir una carpeta"
+
+msgid "View"
+msgstr "Ver"
+
+msgid "Your personal files and folders"
+msgstr "Tus archivos y carpetas personales"

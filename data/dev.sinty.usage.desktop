@@ -1,6 +1,10 @@
 [Desktop Entry]
 Name=Disk Usage
+Name[es]=Uso del disco
+Name[it]=Spazio su disco
 Comment=See which folders and files take up space
+Comment[es]=Mira qué carpetas y archivos ocupan espacio
+Comment[it]=Vedi quali cartelle e file occupano spazio
 Exec=singularity-usage %U
 Icon=dev.sinty.usage
 Terminal=false
@@ -8,13 +12,19 @@ Type=Application
 Categories=System;Utility;
 X-Sinty-FormFactors=desktop;tablet;phone
 Keywords=disk;space;usage;storage;folder;size;analyzer;
+Keywords[es]=disco;espacio;uso;almacenamiento;carpeta;tamaño;analizador;
+Keywords[it]=disco;spazio;uso;archiviazione;cartella;dimensione;analisi;
 StartupWMClass=dev.sinty.usage
 Actions=scan-home;scan-system;
 
 [Desktop Action scan-home]
 Name=Scan Home
+Name[es]=Analizar la carpeta de inicio
+Name[it]=Analizza la home
 Exec=singularity-usage --home
 
 [Desktop Action scan-system]
 Name=Scan the System
+Name[es]=Analizar el sistema
+Name[it]=Analizza il sistema
 Exec=singularity-usage --system
